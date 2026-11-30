@@ -111,23 +111,26 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Quiesces execution and closes durable state.
+    /// Quiesces execution, closes durable state, and waits for snapshot exports.
     ///
     /// Work ahead of the terminal marker drains before storage closes. Submissions
     /// queued behind it are dropped when the sequencer exits, even if queueing was
     /// acknowledged; their execution waiters receive channel errors.
     ///
     /// `dump` serializes chain-mirrored state for an externally paced replica to
-    /// restore on its next open. Internally paced leaders clear that state once
-    /// during startup instead and only flush durable state here.
+    /// restore on its next open. Internally paced leaders clear that state
+    /// during startup instead.
     pub async fn shutdown(&self, dump: bool) -> Result<()> {
         info!(dump, "shutting down the engine");
         self.terminating.store(true, Ordering::Release);
         let _guard = self.pause(SequencerMessage::Shutdown).await?;
-        if dump {
-            self.accounts().dump(None).map_err(KeeperError::from)?;
-        }
-        self.sync(true).map_err(Into::into)
+        let dumped = if dump {
+            self.accounts().dump(None).map_err(KeeperError::from)
+        } else {
+            Ok(())
+        };
+        let synced = self.sync(true);
+        dumped.and(synced).map_err(Into::into)
     }
 
     /// Waits for exclusive account-mutation ownership. An idle accessor releases

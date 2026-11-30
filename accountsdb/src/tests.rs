@@ -640,7 +640,10 @@ fn test_snapshot_export_and_volatile_restore() {
         let bacc = AccountBuilder::default().lamports(20).mode(AccountMode::Mirrored);
         db.store(&[(a, aacc.build()), (b, bacc.build())]).unwrap();
         // SAFETY: the test holds exclusive access to the store.
-        unsafe { db.snapshot(1) }.unwrap()
+        let snapshot = unsafe { db.snapshot(1) }.unwrap();
+        let later = AccountBuilder::default().lamports(30).mode(AccountMode::Mirrored);
+        db.store(&[(b, later.build())]).unwrap();
+        snapshot.write_volatile().unwrap()
     };
 
     // Adopt the snapshot as a new database's active tree.

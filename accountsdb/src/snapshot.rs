@@ -7,6 +7,8 @@ use std::{
 };
 
 use nucleus::MB;
+use solana_account::OwnedAccount;
+use solana_pubkey::Pubkey;
 use tracing::info;
 
 use crate::{
@@ -42,6 +44,23 @@ pub enum SnapshotError {
 /// Result type used by snapshot export and restore helpers.
 pub type SnapshotResult<T> = Result<T, SnapshotError>;
 
+/// A cloned database tree and its volatile accounts captured at the same boundary.
+pub struct Snapshot {
+    directory: PathBuf,
+    volatile: Vec<(Pubkey, OwnedAccount)>,
+}
+
+impl Snapshot {
+    /// Writes the captured volatile accounts and returns the tree's path.
+    pub fn write_volatile(self) -> SnapshotResult<PathBuf> {
+        // Like the map, bincode encodes these pairs as a count followed by keys and values.
+        dump_volatile(self.directory.join(VOLATILE_DB_FILE), |writer| {
+            bincode::serialize_into(writer, &self.volatile)
+        })?;
+        Ok(self.directory)
+    }
+}
+
 /// Active database backup operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackupOp {
@@ -66,14 +85,14 @@ impl AccountsDB {
         Ok(())
     }
 
-    /// Writes a superblock snapshot under `root`.
+    /// Clones the persisted tree under `root` and captures the volatile accounts.
     ///
     /// # Safety
-    /// The caller must exclude account writes for the duration of export and
+    /// The caller must exclude account writes for the duration of capture and
     /// quiesce any raw borrowed views not covered by reader scopes.
     /// Reader admission is paused internally during the packing pass;
     /// ordinary reads may run again while the flushed tree is cloned.
-    pub unsafe fn snapshot(&self, superblock: u64) -> SnapshotResult<PathBuf> {
+    pub unsafe fn snapshot(&self, superblock: u64) -> SnapshotResult<Snapshot> {
         let _timer = metrics::time(Operation::Snapshot);
         let src = self.root.join(ACTIVE_DIR);
         let dst = self.root.join(format!("{PREFIX}{superblock:0>9}"));
@@ -86,11 +105,15 @@ impl AccountsDB {
         }
         // Persisted state must reach disk before we copy the active tree.
         self.persisted.flush(true)?;
-        // Clone the whole active tree, then replace the volatile payload below.
+        // Keep the clone on the AccountsDB filesystem to preserve copy-on-write.
         clonetree::clone_tree(src, &dst, &Default::default()).map_err(Box::new)?;
-        self.dump(Some(&dst))?;
-
-        Ok(dst)
+        // SCC counts entries by scanning buckets; capture in one pass instead.
+        let mut volatile = Vec::new();
+        self.volatile.accounts.iter_sync(|key, account| {
+            volatile.push((*key, account.clone()));
+            true
+        });
+        Ok(Snapshot { directory: dst, volatile })
     }
 
     /// Serializes volatile accounts into `volatile.db` under `dst`.
@@ -99,16 +122,13 @@ impl AccountsDB {
     /// open restores the volatile store and consumes the file. Callers must
     /// prevent concurrent account writes to obtain a coherent image.
     pub fn dump(&self, dst: Option<&PathBuf>) -> SnapshotResult<()> {
-        let _timer = metrics::time(Operation::Dump);
         let path = match dst {
             Some(dst) => dst.join(VOLATILE_DB_FILE),
             None => Self::directory(&self.root).join(VOLATILE_DB_FILE),
         };
-        let db = File::options().create(true).truncate(true).write(true).open(path)?;
-        let mut buffered = BufWriter::with_capacity(4 * MB, db);
-        bincode::serialize_into(&mut buffered, &self.volatile.accounts)?;
-        let db = buffered.into_inner().map_err(|e| e.into_error())?;
-        db.sync_data().map_err(Into::into)
+        dump_volatile(path, |writer| {
+            bincode::serialize_into(writer, &self.volatile.accounts)
+        })
     }
 
     /// Saves or restores the active database tree and returns its destination.
@@ -129,4 +149,16 @@ impl AccountsDB {
         fs::rename(from, to)?;
         Ok(to.clone())
     }
+}
+
+fn dump_volatile(
+    path: PathBuf,
+    serialize: impl FnOnce(&mut BufWriter<File>) -> bincode::Result<()>,
+) -> SnapshotResult<()> {
+    let _timer = metrics::time(Operation::Dump);
+    let db = File::options().create(true).truncate(true).write(true).open(path)?;
+    let mut buffered = BufWriter::with_capacity(4 * MB, db);
+    serialize(&mut buffered)?;
+    let db = buffered.into_inner().map_err(|e| e.into_error())?;
+    db.sync_data().map_err(Into::into)
 }
