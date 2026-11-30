@@ -20,7 +20,7 @@ use crate::{
     volatile::VolatileStore,
 };
 
-pub use snapshot::{BackupOp, SnapshotError, SnapshotResult};
+pub use snapshot::{BackupOp, Snapshot, SnapshotError, SnapshotResult};
 pub use store::mmap::STORAGE_FILE;
 
 mod metrics;

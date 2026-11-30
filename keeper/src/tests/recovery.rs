@@ -5,7 +5,7 @@ use std::fs;
 use accountsdb::AccountEntry;
 use ledger::schema::Signed;
 use nucleus::{
-    ledger::Reset,
+    ledger::{ACCOUNTSDB_SNAPSHOT_FILE, Reset},
     testkit::{V42_ID, block, signed_view},
 };
 use solana_account::{AccountBuilder, AccountMode, ReadableAccount, testkit::delegated_account};
@@ -20,7 +20,7 @@ use solana_transaction_error::TransactionError;
 
 use super::TestKeeper;
 use crate::ResolvedTransaction;
-use crate::testkit::{Dirs, archived_snapshot, corrupt, keeper_builder, seal_and_archive};
+use crate::testkit::{Dirs, corrupt, keeper_builder};
 
 /// Proves startup seeds features, programs, and a no-warmup epoch schedule,
 /// including fixed runtime funding under nondefault rent, sub-32-slot intervals,
@@ -221,11 +221,9 @@ async fn recovers_the_newest_snapshot() {
     let clock = keeper.clock(keeper.blocks().latest());
     // First snapshot captures marker == 1.
     store_marker(&keeper, marker, 1);
-    seal_and_archive(&keeper).await;
-    assert!(
-        archived_snapshot(&keeper).is_some(),
-        "snapshot archived under superblock"
-    );
+    keeper.finalize_superblock(None).unwrap().await.unwrap();
+    let first_archive =
+        keeper.ledger.iter().next().unwrap().directory.join(ACCOUNTSDB_SNAPSHOT_FILE);
     // Second snapshot, in a later superblock, captures marker == 2.
     let mut rent = keeper.rent();
     rent.lamports_per_byte = 5080;
@@ -243,7 +241,13 @@ async fn recovers_the_newest_snapshot() {
         })
         .unwrap();
     store_marker(&keeper, marker, 2);
-    seal_and_archive(&keeper).await;
+    // Close must wait for the export; only wait for the ledger rotation here.
+    let sealed = keeper.finalize_superblock(None).unwrap();
+    assert!(
+        first_archive.is_file(),
+        "the previous export finished before the next one"
+    );
+    sealed.await.unwrap();
     assert_eq!(
         keeper.clock(keeper.blocks().latest()),
         clock,

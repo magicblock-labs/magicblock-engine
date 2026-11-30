@@ -1,13 +1,8 @@
 #![doc = include_str!("../README.md")]
 
-use std::{
-    fs::{self, File},
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::*},
-    },
-    thread,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::*},
 };
 
 use agave_feature_set::FeatureSet;
@@ -19,12 +14,10 @@ use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar;
-use tar::Builder;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
-use zstd::Encoder;
 
-use accountsdb::{AccountEntry, AccountsDB, SnapshotError, SnapshotResult};
+use accountsdb::{AccountEntry, AccountsDB};
 use ledger::{
     LedgerHandle, Superblock,
     request::{ReadRequest, ReplayHandle, ReplayParams, RequestPayload},
@@ -32,7 +25,7 @@ use ledger::{
 };
 use nucleus::{
     config::Authority,
-    ledger::{ACCOUNTSDB_SNAPSHOT_FILE, Block, Checkpoint, Reset, Signed, SuperblockSeal},
+    ledger::{Block, Checkpoint, Reset, Signed, SuperblockSeal},
 };
 use solana_sysvar::{
     clock::Clock, epoch_schedule::EpochSchedule, rent::Rent, slot_hashes::SysvarId,
@@ -40,6 +33,7 @@ use solana_sysvar::{
 
 use crate::{
     accessor::{AccountsAccessor, BlocksAccessor, SuperblockAccessor, TransactionsAccessor},
+    archive::Archiver,
     builder::{DEFAULT_FEATURES, SPONSOR_INIT_BALANCE},
     cache::Caches,
     error::{KeeperError, Result},
@@ -58,6 +52,7 @@ pub use nucleus::runtime::{
 const LEDGER_STREAM_CAPACITY: usize = 16;
 
 mod accessor;
+mod archive;
 pub mod builder;
 mod cache;
 pub mod error;
@@ -89,6 +84,7 @@ pub struct Keeper {
     caches: Caches,
     /// Subscription fanout maps for live updates.
     subscriptions: Arc<Subscriptions>,
+    archiver: Archiver,
 }
 
 impl Keeper {
@@ -159,11 +155,12 @@ impl Keeper {
         Ok(Some(handle))
     }
 
-    /// Snapshot the current superblock, enqueue its seal, and archive the snapshot.
+    /// Captures the current superblock, queues its seal, and starts the export.
     ///
     /// Must run only when account writes and unscoped borrowed views are
     /// quiesced. Accountsdb drains scoped readers during compaction. The returned
     /// signal resolves after the appender durably seals and rotates the ledger.
+    /// If the previous export is still running, this waits before starting the next.
     /// An upstream seal must already be authenticated; its payload must match
     /// the snapshot state, and its signature is retained unchanged.
     pub fn finalize_superblock(
@@ -187,7 +184,7 @@ impl Keeper {
         };
         let completion = self.superblocks().append(seal)?;
         let dir = Superblock::init_dir(&self.ledger.directory, head + 1)?;
-        self.archive(snapshot, dir)?;
+        self.archiver.start(snapshot, &dir, self.subscriptions.clone())?;
         info!(head, "queued superblock seal");
         Ok(completion)
     }
@@ -240,9 +237,17 @@ impl Keeper {
     /// Waits for queued ledger work to become durable, then synchronously
     /// flushes persisted account storage. Volatile accounts are not serialized.
     ///
-    /// A final sync closes every ledger reader and the appender. It is
-    /// irreversible and must only be used during coordinated shutdown.
+    /// A final sync closes the ledger readers and appender, then joins the
+    /// snapshot worker. The caller must prevent new exports before starting it.
     pub fn sync(&self, is_final: bool) -> Result<()> {
+        let result = self.sync_storage(is_final);
+        if is_final {
+            self.archiver.wait();
+        }
+        result
+    }
+
+    fn sync_storage(&self, is_final: bool) -> Result<()> {
         if is_final {
             for _ in 0..self.ledger.reader.receiver_count() {
                 self.ledger.reader.send(ReadRequest::Shutdown)?;
@@ -306,34 +311,6 @@ impl Keeper {
             self.accounts().store(&[(authority, acc.build())])?;
         }
         info!(slot = reset.slot, "reset volatile state");
-        Ok(())
-    }
-
-    /// Spawns a background thread that tars and zstd-compresses the accountsdb
-    /// snapshot at `snapshot` into `target`, removing the snapshot afterward.
-    fn archive(&self, snapshot: PathBuf, target: PathBuf) -> SnapshotResult<()> {
-        let path = target.join(ACCOUNTSDB_SNAPSHOT_FILE);
-        let tmp = target.join(format!("{ACCOUNTSDB_SNAPSHOT_FILE}.tmp"));
-        let dst = File::options().write(true).create(true).truncate(true).open(&tmp)?;
-        let subscriptions = self.subscriptions.clone();
-        thread::Builder::new().name("snapshot-archiver".into()).spawn(move || {
-            {
-                let _timer = metrics::time(Operation::ArchiveSnapshot);
-                let mut tar = Builder::new(Encoder::new(dst, 0)?);
-                tar.append_dir_all(".", &snapshot)?;
-                {
-                    let archive = tar.into_inner()?.finish()?;
-                    metrics::snapshot_size(archive.metadata()?.len());
-                    archive.sync_data()?;
-                }
-                // Rename only after sync so replication cannot serve a partial archive.
-                fs::rename(tmp, &path)?;
-                fs::remove_dir_all(snapshot)?;
-                subscriptions.snapshots.send(&(), &path);
-                Ok::<(), SnapshotError>(())
-            }
-            .inspect_err(|error| error!(?error, "snapshot archival failed"))
-        })?;
         Ok(())
     }
 }

@@ -111,6 +111,7 @@ impl KeeperBuilder {
             ledger,
             caches,
             subscriptions: Subscriptions::new(shutdown),
+            archiver: Default::default(),
         })
     }
 

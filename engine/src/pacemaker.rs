@@ -168,10 +168,9 @@ impl PaceMaker {
 
     /// Advances to `block`, sealing a superblock or sampling a checksum when due.
     ///
-    /// The snapshot and seal submission run behind a barrier because the
-    /// accountsdb export is only coherent while no store operation can race it.
-    /// Once the seal is queued, appender FIFO ordering preserves the boundary
-    /// while execution resumes and the durable rotation completes in parallel.
+    /// The barrier keeps account state stable during snapshot capture and seal
+    /// submission. The archiver writes the captured volatile state; appender
+    /// FIFO ordering preserves the seal boundary after execution resumes.
     async fn handle(&mut self, input: BlockInput, tx: Option<oneshot::Sender<()>>) -> Result<()> {
         let block = input.payload();
         self.sequencer.simulation.send(SimulatorMessage::Block(block)).await?;

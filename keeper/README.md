@@ -53,7 +53,8 @@ data rather than retaining references into mutable storage.
 ## State boundaries
 
 Full superblocks pair recoverable account snapshots with sealed history segments.
-Keeper exports the snapshot, queues the seal, and archives the export asynchronously.
+Keeper captures the snapshot and queues the seal while writes are quiesced.
+The archiver writes the captured volatile accounts and compresses the snapshot.
 Seal completion acknowledges durable rotation, not completion of snapshot archival.
 
 Checksum checkpoints compare persisted state without snapshots, rotation, or forced
@@ -63,7 +64,7 @@ operation and uphold borrowed-reader safety requirements.
 
 Ordinary synchronization makes preceding work durable while services remain
 available. Terminal synchronization is reserved for coordinated shutdown and
-irreversibly closes storage services.
+irreversibly closes storage services and waits for the outstanding snapshot export.
 
 ## Epochs and Clock
 
