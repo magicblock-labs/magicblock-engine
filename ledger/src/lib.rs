@@ -51,7 +51,7 @@ const APPENDER_QUEUE_CAPACITY: usize = 2_048;
 const INDEXER_QUEUE_CAPACITY: usize = 2_048;
 const READER_QUEUE_CAPACITY: usize = 128;
 /// Current on-disk superblock format version.
-const VERSION: LedgerVersion = 1;
+const VERSION: LedgerVersion = 2;
 /// Version tag stored at the start of every superblock metadata header.
 pub type LedgerVersion = u64;
 
@@ -182,15 +182,21 @@ impl Ledger {
         // and all fields that can change while mapped are atomic. This process
         // exclusively creates and updates the metadata file at `meta`.
         let meta = unsafe { MetaMap::<LedgerMeta>::new(&meta) }?;
+        let head = meta.head();
         let retained = meta
             .superblocks()
             .map(|id| Superblock::open_meta(&directory, id))
             .collect::<Result<Vec<_>>>()?;
         let index = Index::new(&directory)?;
         let mut superblocks = BTreeMap::new();
-        for meta in retained {
-            let id = meta.id;
-            superblocks.insert(id, Superblock::open(meta, &index)?);
+        for mut segment in retained {
+            let id = segment.id;
+            if id == head && segment.meta.version != VERSION {
+                // Mark the new format before the appender can emit a compressed entry.
+                segment.meta.version = VERSION;
+                segment.meta.flush()?;
+            }
+            superblocks.insert(id, Superblock::open(segment, &index)?);
         }
         info!(?directory, superblocks = superblocks.len(), "opened ledger");
         Ok(Self {
@@ -345,7 +351,7 @@ impl Superblock {
     fn open_meta(root: &Path, id: u64) -> Result<ValidatedSuperblockMeta> {
         let directory = Self::init_dir(root, id)?;
         let meta = unsafe { MetaMap::<SuperblockMeta>::new(&directory.join(SUPERBLOCK_META)) }?;
-        if meta.version != VERSION {
+        if !matches!(meta.version, 1 | VERSION) {
             return Err(LedgerError::UnsupportedVersion(meta.version));
         }
 

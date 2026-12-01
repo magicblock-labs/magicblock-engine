@@ -14,7 +14,9 @@ use engine::{
 use flume::{Receiver, Sender, TrySendError};
 use ledger::{
     Superblock,
-    schema::{Block, Checkpoint, OwnedBlockstoreEntry, Reset, Signed, SuperblockSeal, blockstore},
+    schema::{
+        Block, Checkpoint, DecodedBlockstoreEntry, Reset, Signed, SuperblockSeal, blockstore,
+    },
 };
 use nucleus::{
     KB,
@@ -251,6 +253,8 @@ impl ReplicationClient {
     async fn resume(&self) -> Result<(BarrierHandle, BlockstorePosition)> {
         let guard = self.barrier().await?;
         self.superblocks().sync(false)?;
+        // Resume uses a byte offset in the reconstructed blockstore. The
+        // source must serve only history written with the same encoding policy and codec.
         Ok((guard, self.superblocks().position()))
     }
 
@@ -360,6 +364,7 @@ impl Ingest {
 
     /// Decodes until transport loss, terminal failure, or the client loop exits.
     fn run(mut self) -> Result<IngestExit> {
+        let mut decoder = blockstore::TransactionDecoder::default();
         loop {
             let entry = match blockstore::decode(&mut self.stream) {
                 Ok(entry) => entry,
@@ -376,33 +381,33 @@ impl Ingest {
                     return Err(wincode::Error::from(error).into());
                 }
             };
-            let message = match entry {
-                OwnedBlockstoreEntry::Transaction(transaction) => {
+            let message = match decoder.decode_entry(entry)? {
+                DecodedBlockstoreEntry::Transaction(transaction) => {
                     self.batch.push(transaction);
                     if self.batch.is_full() && !self.flush()? {
                         return Ok(IngestExit::Stopped);
                     }
                     continue;
                 }
-                OwnedBlockstoreEntry::Block(block) => {
+                DecodedBlockstoreEntry::Block(block) => {
                     if !block.verify(&self.authority) {
                         return Err(ReplicationError::InvalidSignature("block"));
                     }
                     ReplicationMessage::Block(block)
                 }
-                OwnedBlockstoreEntry::Superblock(seal) => {
+                DecodedBlockstoreEntry::Superblock(seal) => {
                     if !seal.verify(&self.authority) {
                         return Err(ReplicationError::InvalidSignature("superblock"));
                     }
                     ReplicationMessage::Superblock(seal)
                 }
-                OwnedBlockstoreEntry::Reset(reset) => {
+                DecodedBlockstoreEntry::Reset(reset) => {
                     if !reset.verify(&self.authority) {
                         return Err(ReplicationError::InvalidSignature("reset"));
                     }
                     ReplicationMessage::Reset(reset)
                 }
-                OwnedBlockstoreEntry::Checkpoint(checkpoint) => {
+                DecodedBlockstoreEntry::Checkpoint(checkpoint) => {
                     if !checkpoint.verify(&self.authority) {
                         return Err(ReplicationError::InvalidSignature("checkpoint"));
                     }

@@ -105,6 +105,12 @@ impl<const SANITIZED: bool, D: TransactionData> TransactionView<SANITIZED, D> {
         self.frame.num_instructions()
     }
 
+    /// Returns the byte length of the serialized instruction region.
+    #[inline]
+    pub fn instruction_bytes(&self) -> u32 {
+        self.frame.instruction_bytes()
+    }
+
     /// Return the number of address table lookups in the transaction.
     #[inline]
     pub fn num_address_table_lookups(&self) -> u8 {

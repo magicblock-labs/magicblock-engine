@@ -6,7 +6,9 @@
 #![cfg(test)]
 
 use std::{
+    io::Cursor,
     net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::unix::fs::FileExt,
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +18,10 @@ use keeper::testkit::{
     Dirs, WireVersion, keeper_builder, load_v42_data, patterned_bytes, sign_versioned_instructions,
     v42_builder, v42_padded_value,
 };
-use ledger::request::{BlockDetails, BlockParams, BlockResponse};
+use ledger::{
+    request::{BlockDetails, BlockParams, BlockResponse},
+    schema::{DecodedBlockstoreEntry, StoredBlockstoreEntry, blockstore},
+};
 use nucleus::{
     KB, Slot,
     config::Authority,
@@ -251,12 +256,46 @@ async fn block_transactions(engine: &TestEngine, slot: Slot) -> Vec<Vec<u8>> {
     block.transactions
 }
 
-/// Large raw transaction frames survive both retained catch-up and live replay.
+/// Signs a compressible standard transaction that ends with the last assignment.
+fn padded_transaction(
+    engine: &TestEngine,
+    state: Pubkey,
+    values: impl Iterator<Item = i64>,
+) -> Vec<u8> {
+    let instructions: Vec<_> = values.map(|value| v42_padded_value(state, value, 16)).collect();
+    let (_, transaction) = sign_versioned_instructions(
+        engine.signer(),
+        WireVersion::Legacy,
+        &instructions,
+        engine.blockhash(),
+    );
+    transaction
+}
+
+/// Reads only the published blockstore prefix, excluding preallocated padding.
+fn blockstore_bytes(engine: &TestEngine, position: BlockstorePosition) -> Vec<u8> {
+    let segment = engine
+        .ledger()
+        .iter()
+        .find(|segment| segment.id == position.superblock)
+        .unwrap();
+    let mut bytes = vec![0; position.offset as usize];
+    segment.blockstore.read_exact_at(&mut bytes, 0).unwrap();
+    bytes
+}
+
+/// Captures a slot and synchronizes its block before reading its transaction body.
+async fn commit_block(engine: &mut TestEngine) -> (Slot, BlockstorePosition) {
+    let slot = engine.blocks().current_slot();
+    engine.advance(1).await;
+    (slot, engine.sync().await)
+}
+
+/// Large standard and private transactions survive retained catch-up and live replay.
 /// Read-only creation and delegated replacement reproduce the same durable state.
 #[tokio::test(flavor = "multi_thread")]
 async fn replays_large_transactions_during_catch_up_and_live_streaming() {
-    const BATCHED_INSTRUCTIONS: usize = 32;
-    const BATCHED_TERMS: usize = 16;
+    const BATCHED_INSTRUCTIONS: i64 = 32;
     const CREATE_DATA_LEN: usize = 64 * KB + 1;
     const UPDATE_DATA_LEN: usize = 128 * KB + 1;
     const ACCOUNT_SLOT: Slot = 42;
@@ -270,15 +309,7 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
 
     // Persist a standard client transaction and a large private create before
     // connecting, forcing both frames through retained-ledger catch-up.
-    let instructions: Vec<_> = (0..BATCHED_INSTRUCTIONS)
-        .map(|value| v42_padded_value(state, value as i64, BATCHED_TERMS))
-        .collect();
-    let (_, client_transaction) = sign_versioned_instructions(
-        leader.signer(),
-        WireVersion::Legacy,
-        &instructions,
-        leader.blockhash(),
-    );
+    let client_transaction = padded_transaction(&leader, state, 0..BATCHED_INSTRUCTIONS);
     let client_transaction_len = client_transaction.len();
     assert!(client_transaction_len > 4 * KB);
     assert!(client_transaction_len < u16::MAX as usize);
@@ -301,9 +332,7 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
         .await
         .expect("large account creation commits");
 
-    let catch_up_slot = leader.blocks().current_slot();
-    leader.advance(1).await;
-    let expected = leader.sync().await;
+    let (catch_up_slot, expected) = commit_block(&mut leader).await;
     let transactions = block_transactions(&leader, catch_up_slot).await;
     assert_eq!(transactions.len(), 2);
     assert_eq!(transactions[0].len(), client_transaction_len);
@@ -318,7 +347,7 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
         &follower,
         expected,
         state,
-        (BATCHED_INSTRUCTIONS - 1) as i64,
+        BATCHED_INSTRUCTIONS - 1,
     )
     .await;
     assert_eq!(follower.get_account(account), leader.get_account(account));
@@ -339,9 +368,7 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
         .await
         .expect("large account update commits");
 
-    let live_slot = leader.blocks().current_slot();
-    leader.advance(1).await;
-    let expected = leader.sync().await;
+    let (live_slot, expected) = commit_block(&mut leader).await;
     let transactions = block_transactions(&leader, live_slot).await;
     assert_eq!(transactions.len(), 1);
     assert!(transactions[0].len() > 64 * KB);
@@ -351,7 +378,7 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
         &follower,
         expected,
         state,
-        (BATCHED_INSTRUCTIONS - 1) as i64,
+        BATCHED_INSTRUCTIONS - 1,
     )
     .await;
     assert_eq!(follower.get_account(account), leader.get_account(account));
@@ -375,9 +402,7 @@ async fn batches_transactions_without_crossing_block_boundaries() {
         let instruction = E::lit(value).compose(state, &[]);
         leader.schedule(&[instruction]).await;
     }
-    let catch_up_slot = leader.blocks().current_slot();
-    leader.advance(1).await;
-    let expected = leader.sync().await;
+    let (catch_up_slot, expected) = commit_block(&mut leader).await;
     let expected_transactions = block_transactions(&leader, catch_up_slot).await;
     assert_eq!(
         expected_transactions.len(),
@@ -407,9 +432,7 @@ async fn batches_transactions_without_crossing_block_boundaries() {
     let live_value = CATCH_UP_TRANSACTIONS + 1;
     let instruction = E::lit(live_value).compose(state, &[]);
     leader.schedule(&[instruction]).await;
-    let live_slot = leader.blocks().current_slot();
-    leader.advance(1).await;
-    let expected = leader.sync().await;
+    let (live_slot, expected) = commit_block(&mut leader).await;
     await_replication(&mut positions, &follower, expected, state, live_value).await;
     assert_eq!(
         block_transactions(&follower, live_slot).await,
@@ -634,12 +657,8 @@ async fn streams_and_resumes_without_duplicate_application() {
     leader.close().await;
 }
 
-/// Models a real leader restart end to end: the connection drops, the engine
-/// goes down and comes back from durable state, and the still-active follower
-/// reconnects and resumes byte-exactly. An update committed just before the
-/// restart is recovered, and a further update produced after it streams live —
-/// each applied exactly once (the non-idempotent increment would overshoot on a
-/// duplicate).
+/// Proves a real leader restart resumes from the exact mixed-format cursor
+/// and applies non-idempotent transactions exactly once.
 #[tokio::test(flavor = "multi_thread")]
 async fn resumes_after_leader_restart() {
     let state = Pubkey::new_unique();
@@ -651,9 +670,28 @@ async fn resumes_after_leader_restart() {
     let mut first_dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
     let mut positions = stream(addr, &mut follower);
 
-    // Bring the follower current before the leader goes down.
+    // End at zero so the increment still detects duplicate or missing execution.
+    let padded = padded_transaction(&leader, state, -31..1);
+    leader.execute(padded.clone()).await.expect("padded transaction commits");
     let expected = commit_increment(&mut leader, state).await;
     await_replication(&mut positions, &follower, expected, state, 1).await;
+
+    let bytes = blockstore_bytes(&leader, expected);
+    let mut records = Cursor::new(&bytes);
+    let entry = blockstore::decode(&mut records).unwrap();
+    assert!(matches!(
+        entry,
+        StoredBlockstoreEntry::CompressedTransaction(_)
+    ));
+    assert!(matches!(
+        blockstore::TransactionDecoder::default().decode_entry(entry).unwrap(),
+        DecodedBlockstoreEntry::Transaction(bytes) if bytes == padded
+    ));
+    assert!(matches!(
+        blockstore::decode(&mut records).unwrap(),
+        StoredBlockstoreEntry::Transaction(_)
+    ));
+    assert_eq!(blockstore_bytes(&follower, expected), bytes);
 
     // Take the dispatcher down, then commit an update the follower cannot see.
     first_dispatcher.terminate().await;
@@ -678,6 +716,10 @@ async fn resumes_after_leader_restart() {
     // slot rather than restarting and stalling the follower.
     let expected = commit_increment(&mut leader, state).await;
     await_replication(&mut positions, &follower, expected, state, 3).await;
+    assert_eq!(
+        blockstore_bytes(&follower, expected),
+        blockstore_bytes(&leader, expected)
+    );
 
     close_follower(follower, &mut leader).await;
     second_dispatcher.terminate().await;

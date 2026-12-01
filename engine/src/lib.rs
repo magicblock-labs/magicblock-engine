@@ -10,7 +10,7 @@ use std::{
 
 use derive_more::Deref;
 use keeper::{Keeper, builder::KeeperBuilder, error::KeeperError};
-use ledger::schema::OwnedBlockstoreEntry;
+use ledger::schema::{DecodedBlockstoreEntry, blockstore::TransactionDecoder};
 use magic_root_program::entrypoint::MagicRootEntrypoint;
 use nucleus::{
     runtime::{self, BarrierGuard, BarrierHandle, BlockInput, SequencerHandle},
@@ -223,17 +223,17 @@ impl Engine {
     /// a reconstructed state whose checksum differs returns
     /// [`ReplayError::StateMismatch`].
     /// Entries come from trusted local storage and are never appended again.
-    async fn replay(&self, entry: OwnedBlockstoreEntry) -> Result<()> {
+    async fn apply_replay_entry(&self, entry: DecodedBlockstoreEntry) -> Result<()> {
         match entry {
-            OwnedBlockstoreEntry::Transaction(txn) => {
+            DecodedBlockstoreEntry::Transaction(txn) => {
                 TransactionAccessor::replay(self, txn)?.schedule().await?;
             }
-            OwnedBlockstoreEntry::Block(block) => {
+            DecodedBlockstoreEntry::Block(block) => {
                 let block = BlockInput::Replay(block);
                 let msg = SequencerMessage::Block { block, tx: None };
                 self.sequencer.send(msg).await?;
             }
-            OwnedBlockstoreEntry::Superblock(expected) => {
+            DecodedBlockstoreEntry::Superblock(expected) => {
                 let _guard = self.barrier().await?;
                 let previous = self.superblocks().sealed().id;
                 self.accounts().set_superblock(expected.id);
@@ -246,11 +246,11 @@ impl Engine {
                     Err(ReplayError::StateMismatch)?;
                 }
             }
-            OwnedBlockstoreEntry::Reset(reset) => {
+            DecodedBlockstoreEntry::Reset(reset) => {
                 let _guard = self.barrier().await?;
                 self.apply_reset(&reset.payload)?;
             }
-            OwnedBlockstoreEntry::Checkpoint(expected) => {
+            DecodedBlockstoreEntry::Checkpoint(expected) => {
                 let _guard = self.barrier().await?;
                 // SAFETY: the barrier excludes account writes and metadata updates.
                 let observed =
@@ -281,8 +281,11 @@ impl Engine {
             sequencer,
             terminating: Default::default(),
         };
+        // Expand at consumption so queued entries retain their stored size.
+        let mut decoder = TransactionDecoder::default();
         while let Some(entry) = replayer.rx.recv().await {
-            engine.replay(entry).await?;
+            let entry = decoder.decode_entry(entry).map_err(ReplayError::from)?;
+            engine.apply_replay_entry(entry).await?;
         }
         replayer
             .response

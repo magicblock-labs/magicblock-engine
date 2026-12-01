@@ -6,7 +6,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use engine::{EngineError, ReplayError, testkit::TestEngine};
-use keeper::testkit::{corrupt, load_v42_data, signed_view, store_v42};
+use keeper::testkit::{corrupt, load_v42_data, signed_view, store_v42, v42_padded_value};
 use nucleus::ledger::ACCOUNTSDB_SNAPSHOT_FILE;
 use solana_account::AccountMode;
 use solana_pubkey::Pubkey;
@@ -76,7 +76,8 @@ async fn replay_rebuilds_state_after_counter_lag() {
     );
     // B: K = 20 sealed into superblock 2; C increments K and lives only in the
     // ledger's unsealed head, past every archived snapshot.
-    let s2 = commit_and_seal(&mut te, key, 20).await;
+    te.execute(&[v42_padded_value(key, 20, 40)]).await.unwrap();
+    let s2 = te.seal_and_archive().await;
     let (signature, transaction) =
         signed_view(&te, None, (E::acc(0) + E::lit(1)).compose(key, &[]));
     let transaction = transaction.inner_data().as_ref().clone();

@@ -44,7 +44,7 @@ use crate::{
     },
     schema::{
         AccountIndex, Balances, Event, Execution, ExecutionDetails, ExecutionHeader,
-        OwnedBlockstoreEntry, TransactionEntry, signature_prefix,
+        StoredBlockstoreEntry, TransactionEntry, signature_prefix,
     },
 };
 
@@ -143,7 +143,7 @@ async fn test_process_crash_recovers_buffered_block() {
     let entries = replay(&ledger, 1).await;
     assert!(matches!(
         entries.as_slice(),
-        [OwnedBlockstoreEntry::Transaction(_), OwnedBlockstoreEntry::Block(block)] if block.slot == 2
+        [StoredBlockstoreEntry::Transaction(_), StoredBlockstoreEntry::Block(block)] if block.slot == 2
     ));
 }
 
@@ -175,11 +175,20 @@ fn executed(
     }
 }
 
+/// Queues a raw transaction fixture without applying the compression policy.
+fn queued(signature: Signature, payload: Arc<Vec<u8>>) -> Event {
+    Event::Transaction(TransactionEntry {
+        signature,
+        payload,
+        try_compress: false,
+    })
+}
+
 /// The `Transaction` + paired `Execution` events that record one transaction in
 /// a block at `slot` (execution result `Ok`).
 fn recorded(sig: Signature, payload: Arc<Vec<u8>>, slot: Slot) -> [Event; 2] {
     let execution = executed(sig, &payload, slot, Ok(()));
-    [Event::Transaction(TransactionEntry { signature: sig, payload }), execution]
+    [queued(sig, payload), execution]
 }
 
 /// Ends superblock `id` and rotates the writer to the next one.
@@ -247,7 +256,7 @@ async fn block_signatures(ledger: &Arc<Ledger>, slot: Slot) -> Vec<Signature> {
 ///
 /// The reader runs on its own thread while the test drains the channel, so a
 /// small mpsc buffer never deadlocks the `blocking_send` in the replay loop.
-async fn replay(ledger: &Arc<Ledger>, superblock: u64) -> Vec<OwnedBlockstoreEntry> {
+async fn replay(ledger: &Arc<Ledger>, superblock: u64) -> Vec<StoredBlockstoreEntry> {
     let (tx, mut rx) = mpsc::channel(4);
     let (payload, handle) = RequestPayload::new(ReplayParams { superblock, tx });
     let (reader_tx, reader_rx) = flume::bounded(1);
@@ -325,12 +334,13 @@ fn block_of(ledger: &Arc<Ledger>, slot: Slot, count: usize) -> Vec<Signature> {
 async fn test_transaction_roundtrip() {
     let (_dir, ledger) = ledger(u64::MAX);
     let account = Pubkey::new_unique();
-    let (sig, bytes) = transaction(&[account]);
+    let (sig, bytes) = transaction(&[account; 256]);
 
     let events = vec![
         Event::Transaction(TransactionEntry {
             signature: sig,
             payload: bytes.clone(),
+            try_compress: true,
         }),
         executed(sig, &bytes, 5, Ok(())),
         Event::Block(Signed {
@@ -339,6 +349,10 @@ async fn test_transaction_roundtrip() {
         }),
     ];
     append(&ledger, events);
+    assert!(matches!(
+        replay(&ledger, 0).await.first(),
+        Some(StoredBlockstoreEntry::CompressedTransaction(_))
+    ));
 
     let response = read_transaction(&ledger, sig).await.expect("transaction present");
     assert_eq!(response.transaction, *bytes);
@@ -399,9 +413,8 @@ async fn test_final_sync_commits_queued_index_work() {
     assert!(read_transaction(&ledger, sig).await.is_some());
 }
 
-// Blockstore payloads may exceed wincode's default 4 MiB preallocation limit.
-// Persisting and replay use the ledger-specific codec bound and must return the
-// original owned bytes unchanged.
+/// Proves large raw entries round-trip and decompression rejects truncated
+/// frames and payloads above the existing private transaction size limit.
 #[tokio::test]
 async fn test_large_transaction_roundtrip() {
     let (_dir, ledger) = ledger(u64::MAX);
@@ -411,10 +424,7 @@ async fn test_large_transaction_roundtrip() {
     let payload = Arc::new(payload);
 
     let events = vec![
-        Event::Transaction(TransactionEntry {
-            signature: sig,
-            payload: payload.clone(),
-        }),
+        queued(sig, payload.clone()),
         Event::Block(Signed {
             payload: Block::new(1, 0),
             signature: Default::default(),
@@ -424,11 +434,24 @@ async fn test_large_transaction_roundtrip() {
 
     let entries = replay(&ledger, 0).await;
     match entries.first() {
-        Some(OwnedBlockstoreEntry::Transaction(transaction)) => {
+        Some(StoredBlockstoreEntry::Transaction(transaction)) => {
             assert_eq!(transaction, payload.as_ref());
         }
         _ => panic!("expected replayed transaction entry"),
     }
+
+    let frame = zstd::bulk::compress(&payload, -1).unwrap();
+    let mut decoder = crate::schema::blockstore::TransactionDecoder::default();
+    let mut decode_frame =
+        |bytes| decoder.decode_entry(StoredBlockstoreEntry::CompressedTransaction(bytes));
+    assert!(decode_frame(frame[..frame.len() - 1].to_vec()).is_err());
+    assert!(matches!(
+        decode_frame(frame).unwrap(),
+        crate::schema::DecodedBlockstoreEntry::Transaction(bytes) if bytes == *payload
+    ));
+    let oversized = vec![0; agave_transaction_view::MAX_MAGICBLOCK_TRANSACTION_SIZE + 1];
+    let frame = zstd::bulk::compress(&oversized, -1).unwrap();
+    assert!(decode_frame(frame).is_err());
 }
 
 // Only paired transaction and execution records are indexed. An unpaired
@@ -443,17 +466,11 @@ async fn test_pending_requires_execution() {
 
     let events = vec![
         // Paired transaction: indexed and readable.
-        Event::Transaction(TransactionEntry {
-            signature: indexed,
-            payload: indexed_bytes.clone(),
-        }),
+        queued(indexed, indexed_bytes.clone()),
         executed(indexed, &indexed_bytes, 1, Ok(())),
         // Transaction with no execution: written to the blockstore but never
         // indexed, so transaction and block lookups cannot resolve it.
-        Event::Transaction(TransactionEntry {
-            signature: orphan,
-            payload: orphan_bytes,
-        }),
+        queued(orphan, orphan_bytes),
         // Execution with no pending transaction: dropped without error.
         Event::Execution {
             execution: execution(stray, 1, Ok(())),
@@ -612,7 +629,7 @@ async fn test_replay_streams_superblocks_through_active_head() {
     let shape: Vec<&str> = entries
         .iter()
         .map(|e| match e {
-            Transaction(_) => "tx",
+            Transaction(_) | CompressedTransaction(_) => "tx",
             Block(_) => "block",
             Superblock { .. } => "seal",
             Reset(_) => "reset",
@@ -688,20 +705,11 @@ async fn test_block_range_spans_superblocks() {
     append(
         &ledger,
         vec![
-            Event::Transaction(TransactionEntry {
-                signature: ok,
-                payload: ok_bytes.clone(),
-            }),
+            queued(ok, ok_bytes.clone()),
             executed(ok, &ok_bytes, 2, Ok(())),
-            Event::Transaction(TransactionEntry {
-                signature: failed,
-                payload: failed_bytes.clone(),
-            }),
+            queued(failed, failed_bytes.clone()),
             executed(failed, &failed_bytes, 2, failure.clone()),
-            Event::Transaction(TransactionEntry {
-                signature: unindexed,
-                payload: unindexed_bytes,
-            }),
+            queued(unindexed, unindexed_bytes),
             Event::Block(Signed {
                 payload: Block::new(2, 200),
                 signature: Default::default(),

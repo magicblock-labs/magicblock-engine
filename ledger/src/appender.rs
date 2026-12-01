@@ -14,7 +14,7 @@ use solana_signature::Signature;
 use tokio::sync::broadcast::Sender;
 use tracing::{info, warn};
 use wincode::Error;
-use zstd::bulk::Compressor;
+use zstd::{bulk::Compressor, zstd_safe::compress_bound};
 
 use crate::{
     Ledger, Superblock, codec,
@@ -38,12 +38,17 @@ pub(crate) const SUPERBLOCK_META: &str = "superblock.meta";
 /// Frequency of ledger size checks in slots.
 pub(crate) const SIZE_CHECK_FREQUENCY: u64 = 512;
 
+const TRANSACTION_COMPRESSION_LEVEL: i32 = -1;
+
 /// Background service that appends ledger events into the active superblock.
 pub(crate) struct LedgerAppender {
     /// Shared top-level ledger state.
     ledger: Arc<Ledger>,
     /// Writable files for the active superblock.
     writer: SuperblockWriter,
+    /// Transaction compression state reused across writes and superblock rotations.
+    transaction_compressor: Compressor<'static>,
+    compression_buffer: Vec<u8>,
     /// Transactions waiting for their matching execution details.
     pending: HashMap<Signature, Span>,
     /// Sole sender for ordered background indexing.
@@ -79,6 +84,8 @@ impl LedgerAppender {
         let mut appender = Self {
             ledger,
             writer,
+            transaction_compressor: Compressor::new(TRANSACTION_COMPRESSION_LEVEL)?,
+            compression_buffer: Vec::new(),
             indexer,
             truncation: None,
             rx,
@@ -143,9 +150,21 @@ impl LedgerAppender {
         Ok(())
     }
 
-    /// Writes a raw transaction and keeps it pending until execution arrives.
+    /// Chooses the smaller encoding and retains its span for execution indexing.
     fn write_transaction(&mut self, transaction: TransactionEntry) -> Result<()> {
-        let entry = BlockstoreEntry::Transaction(transaction.payload.as_slice());
+        let payload = transaction.payload.as_slice();
+        let mut entry = BlockstoreEntry::Transaction(payload);
+        if transaction.try_compress {
+            let compressed = &mut self.compression_buffer;
+            compressed.clear();
+            compressed.reserve(compress_bound(payload.len()));
+            self.transaction_compressor.compress_to_buffer(payload, compressed)?;
+
+            // The variants have equal framing costs, so compare only payload sizes.
+            if compressed.len() < payload.len() {
+                entry = BlockstoreEntry::CompressedTransaction(compressed.as_slice());
+            }
+        }
         let span = self.writer.write_blockstore(&entry)?;
         self.pending.insert(transaction.signature, span);
         metrics::pending_transactions(self.pending.len());

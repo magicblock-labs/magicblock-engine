@@ -7,7 +7,7 @@ use std::{
 };
 
 use engine::{Engine, testkit::TestEngine};
-use ledger::schema::{Block, Checkpoint, OwnedBlockstoreEntry, Reset, Signed, SuperblockSeal};
+use ledger::schema::{Block, Checkpoint, Reset, Signed, StoredBlockstoreEntry, SuperblockSeal};
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
@@ -85,23 +85,23 @@ async fn authenticates_boundary_records() {
         }
         checkpoint.payload.0 += tamper;
         for (kind, record) in [
-            ("block", OwnedBlockstoreEntry::Block(block)),
-            ("superblock", OwnedBlockstoreEntry::Superblock(seal)),
-            ("reset", OwnedBlockstoreEntry::Reset(reset)),
-            ("checkpoint", OwnedBlockstoreEntry::Checkpoint(checkpoint)),
+            ("block", StoredBlockstoreEntry::Block(block)),
+            ("superblock", StoredBlockstoreEntry::Superblock(seal)),
+            ("reset", StoredBlockstoreEntry::Reset(reset)),
+            ("checkpoint", StoredBlockstoreEntry::Checkpoint(checkpoint)),
         ] {
             let case = format!("{kind}, {scenario}");
             let bytes = wincode::serialize(&record).unwrap();
             let (message, result) = ingest(&engine, &bytes, &case);
             if scenario == "valid" {
                 let accepted = match message {
-                    Some(ReplicationMessage::Block(block)) => OwnedBlockstoreEntry::Block(block),
+                    Some(ReplicationMessage::Block(block)) => StoredBlockstoreEntry::Block(block),
                     Some(ReplicationMessage::Superblock(seal)) => {
-                        OwnedBlockstoreEntry::Superblock(seal)
+                        StoredBlockstoreEntry::Superblock(seal)
                     }
-                    Some(ReplicationMessage::Reset(reset)) => OwnedBlockstoreEntry::Reset(reset),
+                    Some(ReplicationMessage::Reset(reset)) => StoredBlockstoreEntry::Reset(reset),
                     Some(ReplicationMessage::Checkpoint(checkpoint)) => {
-                        OwnedBlockstoreEntry::Checkpoint(checkpoint)
+                        StoredBlockstoreEntry::Checkpoint(checkpoint)
                     }
                     _ => panic!("{case}: expected a boundary record"),
                 };
