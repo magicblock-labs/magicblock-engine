@@ -17,6 +17,7 @@ use std::{
     process::Command,
     sync::{Arc, atomic::Ordering::Acquire},
     thread,
+    time::Duration,
 };
 
 use agave_transaction_view::transaction_view::TransactionView;
@@ -87,17 +88,41 @@ fn account_index(payload: &Arc<Vec<u8>>) -> AccountIndex {
     AccountIndex::new(view.static_account_keys())
 }
 
-/// Proves a process crash recovers both the last strong boundary and a complete
-/// block published with Fjall `Buffer` durability.
+/// After process exit before synchronization, the sealed block remains queryable
+/// and the published but unindexed block can be replayed from the blockstore.
 #[tokio::test]
 async fn test_process_crash_recovers_buffered_block() {
     const CHILD_LEDGER: &str = "LEDGER_CRASH_TEST_DIR";
+    const CRASH_EXIT_CODE: i32 = 77;
+
     if let Some(directory) = env::var_os(CHILD_LEDGER) {
         let ledger = Arc::new(Ledger::new(directory.into(), u64::MAX).unwrap());
         block_of(&ledger, 1, 1);
         append(&ledger, vec![seal(&ledger, 1)]);
-        block_of(&ledger, 2, 1);
-        std::process::exit(77);
+
+        let (signature, payload) = transaction(&[Pubkey::new_unique()]);
+        let [transaction, execution] = recorded(signature, payload, 2);
+        let block = Event::Block(Signed {
+            payload: Block::new(2, 200),
+            signature: Signature::default(),
+        });
+        let (append_tx, append_rx) = flume::unbounded();
+        for event in [transaction, execution, block] {
+            append_tx.send(event).unwrap();
+        }
+
+        // Leave both channels open. The unpolled index queue fills with the
+        // transaction, so the appender cannot proceed past the block publication.
+        let (index_tx, _index_rx) = flume::bounded(1);
+        let (position, mut published) = broadcast::channel(1);
+        thread::spawn(move || {
+            LedgerAppender::run(ledger, append_rx, position, IndexerHandle::new(index_tx)).unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), published.recv())
+            .await
+            .expect("buffered block cursor was not published")
+            .expect("appender stopped before publishing the buffered block");
+        std::process::exit(CRASH_EXIT_CODE);
     }
 
     let dir = tempdir();
@@ -110,11 +135,16 @@ async fn test_process_crash_recovers_buffered_block() {
         .env(CHILD_LEDGER, dir.path())
         .status()
         .unwrap();
-    assert_eq!(status.code(), Some(77));
+    assert_eq!(status.code(), Some(CRASH_EXIT_CODE));
 
     let ledger = Arc::new(Ledger::new(dir.path().to_owned(), u64::MAX).unwrap());
     assert!(read_block(&ledger, 1, BlockDetails::None).await.is_some());
-    assert!(read_block(&ledger, 2, BlockDetails::None).await.is_some());
+    assert!(read_block(&ledger, 2, BlockDetails::None).await.is_none());
+    let entries = replay(&ledger, 1).await;
+    assert!(matches!(
+        entries.as_slice(),
+        [OwnedBlockstoreEntry::Transaction(_), OwnedBlockstoreEntry::Block(block)] if block.slot == 2
+    ));
 }
 
 /// Execution metadata carrying a recognizable `fee`/`logs` for read assertions.
