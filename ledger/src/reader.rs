@@ -33,8 +33,8 @@ use crate::{
         TransactionStatusReadResult,
     },
     schema::{
-        Block, BlockstoreEntry, Execution, ExecutionHeader, MAX_EXECUTION_DETAILS_SIZE,
-        OwnedBlockstoreEntry, blockstore, signature_prefix,
+        Block, BlockstoreEntry, DecodedBlockstoreEntry, Execution, ExecutionHeader,
+        MAX_EXECUTION_DETAILS_SIZE, StoredBlockstoreEntry, blockstore, signature_prefix,
     },
 };
 
@@ -44,8 +44,10 @@ pub(crate) struct LedgerReader {
     rx: Receiver<ReadRequest>,
     /// Shared top-level ledger state.
     ledger: Arc<Ledger>,
-    /// Reusable zstd decompressor.
-    decompressor: Decompressor<'static>,
+    /// Zstd decoder with the execution-details dictionary.
+    execution_decompressor: Decompressor<'static>,
+    /// Dictionary-free blockstore transaction decoder.
+    transaction_decoder: blockstore::TransactionDecoder,
     /// Scratch buffers reused across requests.
     buffers: ReadBuffers,
 }
@@ -65,7 +67,8 @@ impl LedgerReader {
         Ok(Self {
             rx,
             ledger,
-            decompressor: codec::decompressor()?,
+            execution_decompressor: codec::decompressor()?,
+            transaction_decoder: Default::default(),
             buffers,
         })
     }
@@ -252,12 +255,13 @@ impl LedgerReader {
             // Transactions precede their block boundary and do not carry a
             // slot, so only the current block's prefixes need buffering.
             let mut signatures = Vec::new();
+            let decoder = &mut self.transaction_decoder;
             let complete = visit_blockstore(&superblock, |entry| {
                 use BlockstoreEntry::*;
                 if request.cancelled() || tx.is_closed() {
                     return Ok(false);
                 }
-                match entry {
+                match decoder.decode_entry(entry)? {
                     Transaction(transaction) => {
                         signatures.push(signature_prefix(&signature(&transaction)?));
                     }
@@ -303,7 +307,7 @@ impl LedgerReader {
         Ok(())
     }
 
-    /// Reads and decodes a raw transaction entry.
+    /// Reads the original signed bytes at an indexed transaction span.
     fn transaction_entry(&mut self, superblock: &Superblock, span: Span) -> Result<Vec<u8>> {
         let entry = self.blockstore_entry(superblock, span)?;
         let BlockstoreEntry::Transaction(transaction) = entry else {
@@ -326,7 +330,7 @@ impl LedgerReader {
 
         let compressed = &self.buffers.executions[header_size..];
         let size = self
-            .decompressor
+            .execution_decompressor
             .decompress_to_buffer(compressed, self.buffers.details.as_mut_slice())?;
         let details = self.buffers.decoder.decode(&self.buffers.details[..size])?;
         Ok(Execution { header, details })
@@ -337,11 +341,10 @@ impl LedgerReader {
         &mut self,
         superblock: &Superblock,
         span: Span,
-    ) -> Result<OwnedBlockstoreEntry> {
+    ) -> Result<DecodedBlockstoreEntry> {
         self.buffers.read_blockstore(superblock, span)?;
-        let bytes = self.buffers.blockstore.as_slice();
-        let entry = blockstore::decode(bytes).map_err(Into::<Error>::into)?;
-        Ok(entry)
+        let entry = blockstore::decode(self.buffers.blockstore.as_slice()).map_err(Error::from)?;
+        self.transaction_decoder.decode_entry(entry)
     }
 
     /// Builds the block response requested by the caller.
@@ -424,8 +427,8 @@ impl LedgerReader {
         let mut transactions = Vec::new();
         while cursor.position() < blockstore.len() && request.is_none_or(|r| !r.cancelled()) {
             use BlockstoreEntry::*;
-            let entry = blockstore::decode(&mut cursor).map_err(Into::<Error>::into)?;
-            let transaction = match entry {
+            let entry = blockstore::decode(&mut cursor).map_err(Error::from)?;
+            let transaction = match self.transaction_decoder.decode_entry(entry)? {
                 Transaction(transaction) => transaction,
                 Reset(_) | Checkpoint(_) => continue,
                 _ => {
@@ -528,7 +531,7 @@ unsafe impl Send for LedgerReader {}
 /// Visits published entries in one superblock until EOF or the visitor stops.
 fn visit_blockstore(
     superblock: &Superblock,
-    mut visit: impl FnMut(OwnedBlockstoreEntry) -> Result<bool>,
+    mut visit: impl FnMut(StoredBlockstoreEntry) -> Result<bool>,
 ) -> Result<bool> {
     let limit = superblock.meta.cursors.blockstore.load(Acquire);
     // Replay and startup history scans are serialized; every other reader uses
@@ -537,7 +540,7 @@ fn visit_blockstore(
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file.take(limit));
     while !reader.fill_buf()?.is_empty() {
-        let entry = blockstore::decode(&mut reader).map_err(Into::<Error>::into)?;
+        let entry = blockstore::decode(&mut reader).map_err(Error::from)?;
         if !visit(entry)? {
             return Ok(false);
         }

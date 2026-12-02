@@ -4,7 +4,7 @@ use engine::testkit::{Pacing, TestEngine};
 use keeper::testkit::{Dirs, keeper_builder};
 use ledger::{
     request::{ReadRequest, ReplayParams, RequestPayload},
-    schema::OwnedBlockstoreEntry,
+    schema::StoredBlockstoreEntry,
 };
 use tokio::sync::mpsc;
 
@@ -40,9 +40,9 @@ async fn checkpoint_intervals_preserve_superblock_boundaries() {
         let mut seals = Vec::new();
         while let Some(entry) = rx.recv().await {
             match entry {
-                OwnedBlockstoreEntry::Block(block) => slot = block.slot,
-                OwnedBlockstoreEntry::Checkpoint(_) => checkpoints.push(slot),
-                OwnedBlockstoreEntry::Superblock(_) => seals.push(slot),
+                StoredBlockstoreEntry::Block(block) => slot = block.slot,
+                StoredBlockstoreEntry::Checkpoint(_) => checkpoints.push(slot),
+                StoredBlockstoreEntry::Superblock(_) => seals.push(slot),
                 _ => {}
             }
         }

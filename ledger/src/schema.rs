@@ -1,12 +1,12 @@
 //! Ledger wire, event, and on-disk blockstore formats.
 //!
-//! The blockstore is a wincode stream of raw transactions in execution order.
+//! The blockstore is a wincode stream of transaction records in execution order.
 //! Block entries delimit the transactions that belong to each Solana-like
 //! block, and a superblock seal terminates a truncatable group of blocks.
 //! Execution details live in a separate file as a wincode header followed by
 //! a zstd-compressed bitcode payload.
 
-use std::sync::Arc;
+use std::{convert::Infallible, sync::Arc};
 
 use bitcode::{Decode, Encode};
 use derive_more::Deref;
@@ -23,8 +23,12 @@ use crate::index::{AccountPrefix, Span, account_prefix};
 /// Byte offset into a ledger data file.
 pub(crate) type Offset = u64;
 
-/// Owned blockstore entry used when replaying persisted ledger data.
-pub type OwnedBlockstoreEntry = BlockstoreEntry<Vec<u8>>;
+/// Owned blockstore record in its stored representation.
+pub type StoredBlockstoreEntry = BlockstoreEntry<Vec<u8>>;
+
+/// A record with signed transaction bytes. `Infallible` rules out a compressed
+/// payload without defining a second set of boundary records.
+pub type DecodedBlockstoreEntry = BlockstoreEntry<Vec<u8>, Infallible>;
 
 /// Bytes retained from a signature for compact indexing and deduplication.
 pub const SIGNATURE_PREFIX_LEN: usize = 16;
@@ -54,17 +58,57 @@ pub(crate) const MAX_EXECUTION_DETAILS_SIZE: usize = 4 * nucleus::MB;
 /// smaller default. Writers enforce the encoded-size bound before reaching this
 /// codec.
 pub mod blockstore {
-    use super::{BlockstoreEntry, MAX_ENTRY_SIZE, OwnedBlockstoreEntry};
+    use agave_transaction_view::MAX_MAGICBLOCK_TRANSACTION_SIZE;
+    use zstd::{bulk::Decompressor, zstd_safe::get_frame_content_size};
+
+    use super::{BlockstoreEntry, DecodedBlockstoreEntry, MAX_ENTRY_SIZE, StoredBlockstoreEntry};
+    use crate::{LedgerError, Result};
     use wincode::{
         ReadResult, WriteResult,
         config::Configuration,
         io::{Reader, Writer},
     };
 
-    /// Decodes the next entry without consuming bytes belonging to a following entry.
-    pub fn decode<'de>(src: impl Reader<'de>) -> ReadResult<OwnedBlockstoreEntry> {
+    /// Reads one complete record, leaving compressed transaction payloads as stored.
+    pub fn decode<'de>(src: impl Reader<'de>) -> ReadResult<StoredBlockstoreEntry> {
         let config = Configuration::default().with_preallocation_size_limit::<MAX_ENTRY_SIZE>();
         wincode::config::deserialize_from(src, config)
+    }
+
+    /// Reusable decoder for dictionary-free transaction frames.
+    #[derive(Default)]
+    pub struct TransactionDecoder(Decompressor<'static>);
+
+    impl TransactionDecoder {
+        fn decompress(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+            // Use the frame's size without letting it dictate an unbounded allocation.
+            let size = get_frame_content_size(frame)
+                .ok()
+                .flatten()
+                .filter(|size| (1..=MAX_MAGICBLOCK_TRANSACTION_SIZE as u64).contains(size))
+                .ok_or(LedgerError::Corruption(
+                    "invalid compressed transaction size",
+                ))?;
+            self.0
+                .decompress(frame, size as usize)
+                .map_err(LedgerError::TransactionCompression)
+        }
+
+        /// Restores transaction bytes and leaves boundary records unchanged.
+        pub fn decode_entry(
+            &mut self,
+            entry: StoredBlockstoreEntry,
+        ) -> Result<DecodedBlockstoreEntry> {
+            use BlockstoreEntry::*;
+            Ok(match entry {
+                Transaction(bytes) => Transaction(bytes),
+                CompressedTransaction(frame) => Transaction(self.decompress(&frame)?),
+                Block(block) => Block(block),
+                Superblock(seal) => Superblock(seal),
+                Reset(reset) => Reset(reset),
+                Checkpoint(checkpoint) => Checkpoint(checkpoint),
+            })
+        }
     }
 
     /// Writes one entry without changing the default blockstore wire encoding.
@@ -116,6 +160,8 @@ pub struct TransactionEntry {
     pub signature: Signature,
     /// Serialized sanitized transaction bytes shared with the appender.
     pub payload: Arc<Vec<u8>>,
+    /// Try compression, keeping raw bytes unless the result is smaller.
+    pub try_compress: bool,
 }
 
 /// Namespaced account prefixes needed to index one executed transaction.
@@ -133,8 +179,10 @@ impl AccountIndex {
 }
 
 /// One typed entry in the blockstore stream.
+///
+/// Variant order defines the on-disk tags; append new variants at the end.
 #[derive(SchemaRead, SchemaWrite)]
-pub enum BlockstoreEntry<T> {
+pub enum BlockstoreEntry<T, C = T> {
     /// Delimits the preceding transactions as one block and stores its hash.
     Block(Signed<Block>),
     /// Serialized transaction bytes.
@@ -145,6 +193,8 @@ pub enum BlockstoreEntry<T> {
     Reset(Signed<Reset>),
     /// Fresh persisted-state checksum at this stream position.
     Checkpoint(Signed<Checkpoint>),
+    /// Serialized transaction bytes in one dictionary-free Zstd frame.
+    CompressedTransaction(C),
 }
 
 /// Fixed execution prefix stored before the compressed bitcode payload.

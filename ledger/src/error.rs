@@ -20,6 +20,10 @@ pub enum LedgerError {
     /// Wincode failed while serializing the blockstore stream.
     #[error("ledger blockstore codec error: {0}")]
     Wincode(#[source] wincode::Error),
+    /// Zstd could not decompress a transaction frame.
+    #[error("invalid compressed blockstore transaction: {0}")]
+    #[from(skip)]
+    TransactionCompression(#[source] io::Error),
     /// Bitcode failed while serializing execution details.
     #[error("ledger execution-details codec error: {0}")]
     Bitcode(#[source] bitcode::Error),

@@ -230,6 +230,24 @@ impl TransactionFrame {
         self.instructions.num_instructions()
     }
 
+    /// Returns the byte length of the serialized instruction region.
+    #[inline]
+    pub(crate) fn instruction_bytes(&self) -> u32 {
+        match &self.instructions {
+            InstructionsFrame::LegacyAndV0 { .. } => {
+                let start = self.recent_blockhash_offset + size_of::<Hash>() as u32;
+                let end = if matches!(self.version(), TransactionVersion::V0) {
+                    // The cached lookup offset follows the one-byte lookup count.
+                    self.address_table_lookup.offset - 1
+                } else {
+                    self.data_len
+                };
+                end - start
+            }
+            InstructionsFrame::V1 { headers_offset, .. } => self.signature.offset - headers_offset,
+        }
+    }
+
     /// Return the number of address table lookups in the transaction.
     #[inline]
     pub(crate) fn num_address_table_lookups(&self) -> u8 {

@@ -125,6 +125,8 @@ pub struct TransactionsAccessor<'a> {
     pub(crate) keeper: &'a Keeper,
 }
 
+const MIN_INSTRUCTION_BYTES_FOR_COMPRESSION: u32 = 128;
+
 impl<'a> TransactionsAccessor<'a> {
     /// Loads the full retained transaction for `signature`.
     pub async fn get(&self, signature: Signature) -> Result<Option<TransactionResponse>> {
@@ -212,6 +214,7 @@ impl<'a> TransactionsAccessor<'a> {
         let event = Event::Transaction(TransactionEntry {
             signature,
             payload: transaction.inner_data().clone(),
+            try_compress: transaction.instruction_bytes() >= MIN_INSTRUCTION_BYTES_FOR_COMPRESSION,
         });
         self.keeper.ledger.appender.send_async(event).await?;
         Ok(Ok(()))
