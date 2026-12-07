@@ -9,7 +9,6 @@
   <img src="https://img.shields.io/badge/rust-1.96.1-orange?logo=rust" alt="Rust 1.96.1">
   <img src="https://img.shields.io/badge/edition-2024-blue" alt="Edition 2024">
   <img src="https://img.shields.io/badge/Solana-SVM-14F195?logo=solana&logoColor=white" alt="Solana SVM">
-  <img src="https://img.shields.io/badge/status-experimental-yellow" alt="Status experimental">
   <img src="https://img.shields.io/badge/version-0.28.0-lightgrey" alt="Version 0.28.0">
 </p>
 
