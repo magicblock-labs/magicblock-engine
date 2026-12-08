@@ -13,7 +13,7 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 /// Account read outcomes.
 const READS: MetricSpec = MetricSpec {
     name: "accountsdb_reads",
-    help: "Account reads resolved from volatile or persistent storage, or missing from both; excludes existence checks and errors.",
+    help: "Account reads by resolved result: volatile storage, persistent storage, or absent from both. Excludes existence checks and read errors.",
 };
 /// Borrowed account commit counter.
 const COMMITS: MetricSpec = MetricSpec {

@@ -23,17 +23,17 @@ const PENDING_TRANSACTIONS: MetricSpec = MetricSpec {
 /// Total committed transactions from ledger metadata.
 const TRANSACTIONS: MetricSpec = MetricSpec {
     name: "ledger_transactions",
-    help: "Current total transactions committed into ledger metadata.",
+    help: "Transactions recorded in ledger metadata since genesis, not just in retained history.",
 };
 /// Total committed blocks from ledger metadata.
 const BLOCKS: MetricSpec = MetricSpec {
     name: "ledger_blocks",
-    help: "Current total blocks committed into ledger metadata.",
+    help: "Blocks recorded in ledger metadata since genesis, not just in retained history.",
 };
-/// Total superblocks allocated from ledger metadata.
+/// Active superblock ID from ledger metadata.
 const SUPERBLOCKS: MetricSpec = MetricSpec {
     name: "ledger_superblocks",
-    help: "Current total ledger superblocks allocated from genesis.",
+    help: "Active ledger superblock ID, not the number of retained superblocks.",
 };
 
 /// Ledger operation used as a low-cardinality operation label.
@@ -114,7 +114,7 @@ struct Metrics {
     transactions: IntGauge,
     /// Runtime block total gauge.
     blocks: IntGauge,
-    /// Runtime superblock total gauge.
+    /// Active superblock ID gauge.
     superblocks: IntGauge,
 }
 

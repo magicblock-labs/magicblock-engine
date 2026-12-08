@@ -14,11 +14,11 @@ const OPERATION_TIME: MetricSpec = MetricSpec {
 };
 const CLIENT_STREAM_CONNECTED: MetricSpec = MetricSpec {
     name: "replicator_client_stream_connected",
-    help: "Whether the replication client currently holds a live blockstore stream.",
+    help: "Whether a replication client blockstore stream is open (1) or closed (0). Does not measure replication progress.",
 };
 const SERVER_CONNECTIONS: MetricSpec = MetricSpec {
     name: "replicator_server_connections",
-    help: "Current replication server connection workers.",
+    help: "Active replication server connection workers.",
 };
 const CLIENT_CONNECTION_ATTEMPTS: MetricSpec = MetricSpec {
     name: "replicator_client_connection_attempts",

@@ -20,7 +20,7 @@ const OPERATION_TIME: MetricSpec = MetricSpec {
 /// Account load cache entries.
 const ACCOUNT_CACHE_ENTRIES: MetricSpec = MetricSpec {
     name: "keeper_account_cache_entries",
-    help: "Current account load cache entries.",
+    help: "Accounts currently tracked in the keeper recency cache.",
 };
 /// Block hash cache entries.
 const BLOCK_HASH_CACHE_ENTRIES: MetricSpec = MetricSpec {
@@ -40,12 +40,12 @@ const ACCOUNT_CACHE_EVICTIONS: MetricSpec = MetricSpec {
 /// Account resolution conflict counter.
 const ACCOUNT_RESOLUTION_RACES: MetricSpec = MetricSpec {
     name: "keeper_account_resolution_races",
-    help: "Account resolution race conditions.",
+    help: "Account mutation claims that encountered an existing reservation.",
 };
 /// Slow multicast consumer disconnection counter.
 const SLOW_CONSUMER_DISCONNECTS: MetricSpec = MetricSpec {
     name: "keeper_subscription_slow_consumer_disconnects",
-    help: "Multicast receivers disconnected because their queue was full.",
+    help: "Multicast receiver disconnections due to full queues, by subscription type.",
 };
 
 /// Keeper operation used as a low-cardinality operation label.
