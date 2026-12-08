@@ -117,7 +117,7 @@ impl AccountsDB {
         AccountLoader::new(self)
     }
 
-    /// Reads each program-owned account without letting borrowed images escape.
+    /// Reads program-owned accounts, skipping cached absence markers.
     ///
     /// The iterator retains reader admission and the persisted index snapshot.
     /// `reader` may run again after a concurrent image publish and must have no
@@ -138,9 +138,11 @@ impl AccountsDB {
             db: self,
             _reader: guard,
         };
-        Ok(iter.map(move |(pubkey, account)| {
-            let result = AccountSeqLock::new(account).read(|account| reader(&pubkey, account));
-            (pubkey, result)
+        Ok(iter.filter_map(move |(pubkey, account)| {
+            let result = AccountSeqLock::new(account).read(|account| {
+                (!account.is(AccountMode::Missing)).then(|| reader(&pubkey, account))
+            });
+            result.map(|result| (pubkey, result))
         }))
     }
 

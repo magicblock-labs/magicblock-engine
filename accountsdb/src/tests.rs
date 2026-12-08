@@ -720,7 +720,11 @@ fn test_volatile_owner_remap() {
     store(
         &db,
         k,
-        AccountBuilder::default().lamports(10).owner(x).build(),
+        AccountBuilder::default()
+            .lamports(10)
+            .owner(x)
+            .mode(AccountMode::Mirrored)
+            .build(),
     );
     assert_eq!(program(&db, &x), vec![k]);
 
