@@ -63,8 +63,6 @@ pub enum Service {
     TransactionSimulator,
     /// Subscription map cleanup worker.
     SubscriptionsCleanup,
-    /// Block pacing task.
-    PaceMaker,
     /// Leader-side service streaming blockstore bytes to followers.
     ReplicationDispatcher,
     /// Follower-side service pulling replicated state from the leader.
@@ -79,10 +77,9 @@ impl Service {
             Rpc | ChainSyncWorker | ChainSyncWebSocket | ChainSyncGrpc(_) | OnchainSetup
             | TaskScheduler | IntentExecution | UndelegationRequests | FeeClaim
             | ReplicationClient => ShutdownTier::One,
-            PaceMaker => ShutdownTier::Two,
-            // The pacemaker drains the sequencer and sends the appender's final
-            // sync before either service reaches this tier.
-            Sequencer | LedgerAppender | LedgerIndexer => ShutdownTier::Three,
+            Sequencer => ShutdownTier::Two,
+            // The sequencer finishes producing records before the ledger workers exit.
+            LedgerAppender | LedgerIndexer => ShutdownTier::Three,
             Metrics => ShutdownTier::Four,
             _ => ShutdownTier::Four,
         }

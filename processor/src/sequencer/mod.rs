@@ -1,22 +1,28 @@
 //! Transaction sequencer: preserves input order for account conflicts and fans
 //! dependency-free transactions out to a pool of executors.
 
-use std::{sync::Arc, thread};
+use std::{future::pending, sync::Arc, thread, time::Duration};
 
 use blake3::Hasher;
 use keeper::Keeper;
 use nucleus::{
     Slot,
-    ledger::Signed,
+    ledger::{Block, Signed},
     runtime::{
         self, BarrierGuard, BlockInput, ExecutionRequest, SequencerHandle, SimulatorMessage,
     },
     shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
+    unix_time,
 };
 use solana_hash::Hash;
 use solana_program_runtime::loaded_programs::ProgramCache;
 use solana_signature::Signature;
-use tokio::{runtime::Builder, sync::mpsc, task};
+use tokio::{
+    runtime::Builder,
+    sync::mpsc,
+    task,
+    time::{self, Interval, MissedTickBehavior},
+};
 use tracing::{debug, error, info};
 
 use crate::{
@@ -51,6 +57,49 @@ pub(crate) struct ReadyTransaction {
     pub(crate) request: ExecutionRequest,
 }
 
+/// How the sequencer advances blocks and whether it writes live history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Produce blocks on a local interval.
+    Internal,
+    /// Receive boundaries in the same queue as transactions.
+    External,
+    /// Reapply retained ledger entries without writing new history.
+    Replay,
+}
+
+struct SequencerInput {
+    requests: mpsc::Receiver<SequencerMessage>,
+    mode: Mode,
+}
+
+enum Pacer {
+    Internal(Interval),
+    External,
+}
+
+impl Pacer {
+    fn new(mode: Mode, period: Duration) -> Self {
+        match mode {
+            Mode::Internal => {
+                let mut ticker = time::interval_at(time::Instant::now() + period, period);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                Self::Internal(ticker)
+            }
+            Mode::External | Mode::Replay => Self::External,
+        }
+    }
+
+    async fn tick(&mut self) {
+        match self {
+            Self::Internal(ticker) => {
+                ticker.tick().await;
+            }
+            Self::External => pending().await,
+        }
+    }
+}
+
 /// Schedules inbound transactions onto executors, ordering per-account
 /// dependencies and finalizing block boundaries.
 pub struct Sequencer {
@@ -60,21 +109,15 @@ pub struct Sequencer {
     cache: Arc<ProgramCache>,
     /// Block-local dependency graph preserving input order for account conflicts.
     ordering: OrderingTable,
-    /// Inbound stream of transactions and block boundaries.
-    rx: mpsc::Receiver<SequencerMessage>,
-    /// Simulator participates in execution-boundary quiescence.
+    input: SequencerInput,
     simulation: mpsc::Sender<SimulatorMessage>,
     /// Hash-chain state for the block currently being sequenced.
     hasher: BlockHasher,
     /// The executor pool and its availability bookkeeping.
     executors: Executors,
-    /// Slot currently being sequenced.
-    slot: Slot,
-    /// Handle used to observe and report cooperative shutdown.
     shutdown: ShutdownHandle,
-    /// Whether the sequencer runs in ledger-replay mode; propagated to every
-    /// spawned executor (see the executor's `replay` field).
-    replay: bool,
+    /// The previous seal must rotate the ledger before the next snapshot.
+    sealed: Option<oneshot::Receiver<()>>,
 }
 
 impl Sequencer {
@@ -84,9 +127,10 @@ impl Sequencer {
         state: Arc<Keeper>,
         cache: Arc<ProgramCache>,
         shutdown: &mut ShutdownManager,
-        replay: bool,
+        mode: Mode,
     ) -> Result<(Self, SequencerHandle)> {
         cache.invalidate();
+        let replay = mode == Mode::Replay;
         let count = executors.clamp(1, MAX_EXECUTORS as usize);
         metrics::init();
         let (event_tx, event_rx) = mpsc::channel(count);
@@ -105,21 +149,20 @@ impl Sequencer {
 
         let hasher = BlockHasher::new(state.blockhash());
 
-        let (execution, rx) = mpsc::channel(1024);
+        let (execution, requests) = mpsc::channel(1024);
         let simulation = TransactionSimulator::spawn(state.clone(), cache.clone(), shutdown)?;
         let shutdown = shutdown.handle(Service::Sequencer);
 
         let sequencer = Self {
-            slot: state.blocks().current_slot(),
             state,
             cache,
             simulation: simulation.clone(),
             ordering: Default::default(),
             executors: Executors::new(executors, event_rx),
-            rx,
+            input: SequencerInput { requests, mode },
             hasher,
             shutdown,
-            replay,
+            sealed: None,
         };
         let handle = SequencerHandle { execution, simulation };
         info!(executors = count, replay, "sequencer started");
@@ -128,71 +171,84 @@ impl Sequencer {
 
     /// Moves the sequencer onto its own thread with a current-thread runtime.
     pub fn spawn(self) -> Result<()> {
-        let runtime = Builder::new_current_thread().build()?;
+        let runtime = Builder::new_current_thread().enable_time().build()?;
         thread::Builder::new()
             .name("transaction-sequencer".into())
             .spawn(move || runtime.block_on(task::unconstrained(self.run())))?;
         Ok(())
     }
 
-    /// Handles executor completions, inbound messages, and shutdown,
-    /// then drains on orderly cancellation and joins the executor threads.
     async fn run(mut self) {
-        let mut reason = match self.process().await {
+        let mode = self.input.mode;
+        let internal = mode == Mode::Internal;
+        let result = match self.process().await {
+            Ok(()) if internal => self.close_slot().await,
+            Ok(()) => self.drain().await,
+            Err(error) => Err(error),
+        };
+
+        drop(self.input);
+        self.executors.join();
+        // Startup replay only borrows the storage that live execution will use.
+        let result = if mode != Mode::Replay {
+            // Flush records already produced even if execution failed.
+            result.and(self.state.shutdown(!internal).map_err(Into::into))
+        } else {
+            result
+        };
+        // Release engine storage before reporting completion.
+        drop(self.state);
+        let reason = match result {
             Ok(()) => ShutdownReason::Signalled,
             Err(error) => {
                 error!(?error, "sequencer failed, terminating");
                 ShutdownReason::Error(Box::new(error))
             }
         };
-        if matches!(reason, ShutdownReason::Signalled) {
-            info!("sequencer is draining the in-flight work");
-            if let Err(error) = self.drain().await {
-                error!(?error, "sequencer drain failed, terminating");
-                reason = ShutdownReason::Error(Box::new(error));
-            }
-        }
-        self.executors.join();
-        // Release engine storage before the manager can reopen it.
-        drop(self.state);
         self.shutdown.terminate(reason);
     }
 
-    /// Processes ordered messages and completions until shutdown or execution failure.
     async fn process(&mut self) -> Result<()> {
+        let mut pacer = Pacer::new(self.input.mode, self.state.blockstore_params().blocktime);
+        let mut draining = false;
         loop {
             tokio::select! {
                 biased;
-                Some(msg) = self.rx.recv(), if self.accepting() => {
+
+                _ = self.shutdown.signalled(), if !draining => {
+                    self.input.requests.close();
+                    draining = true;
+                    continue;
+                }
+                Some(event) = self.executors.events.recv() => self.handle_event(event),
+                _ = pacer.tick(), if !draining => self.close_slot().await,
+                msg = self.input.requests.recv(), if self.accepting() => {
+                    let Some(msg) = msg else { return Ok(()) };
                     match msg {
                         SequencerMessage::Transaction(txn) => self.schedule(txn).await,
-                        SequencerMessage::Block { block, tx } => self.finalize(block, tx).await,
-                        SequencerMessage::Checkpoint { block, tx, guard } => {
-                            self.finalize(BlockInput::Production(block), tx).await?;
-                            self.pause(guard).await;
+                        SequencerMessage::Block { block, tx } => {
+                            self.finalize(block).await?;
+                            if let Some(submitted) = tx {
+                                let _ = submitted.send(());
+                            }
                             Ok(())
                         }
                         SequencerMessage::Barrier(guard) => self.barrier(guard).await,
-                        SequencerMessage::Shutdown(guard) => {
-                            self.rx.close();
-                            // The simulator may already have stopped during coordinated shutdown.
-                            self.drain().await?;
-                            self.pause(guard).await;
-                            // Do not resume ingress after terminal storage synchronization.
-                            self.shutdown.signalled().await;
-                            return Ok(());
-                        }
                     }
                 }
-                Some(event) = self.executors.events.recv() => self.handle_event(event),
-                _ = self.shutdown.signalled() => return Ok(()),
             }?;
         }
     }
 
+    async fn close_slot(&mut self) -> Result<()> {
+        let slot = self.state.blocks().current_slot();
+        let block = Block::new(slot, unix_time().as_secs() as i64);
+        self.finalize(BlockInput::Production(block)).await
+    }
+
     /// Registers a transaction in input order and dispatches all ready work.
     async fn schedule(&mut self, request: ExecutionRequest) -> Result<()> {
-        if !self.replay
+        if self.input.mode != Mode::Replay
             && let Err(error) = self.state.transactions().append(&request.transaction).await?
         {
             metrics::failed_transaction(FailureKind::SequencerDrop);
@@ -253,20 +309,15 @@ impl Sequencer {
             .map_err(|_| Service::TransactionSimulator)?;
         simulation.acknowledged.await.map_err(|_| Service::TransactionSimulator)?;
         let features = self.state.features();
-        self.pause(guard).await;
+        info!("sequencer is halting operation");
+        let _ = guard.acknowledged.send(());
+        let _ = guard.released.await;
+        info!("sequencer is resuming operation");
         if !Arc::ptr_eq(&features, &self.state.features()) {
             self.cache.invalidate();
         }
         drop(simulation.released);
         Ok(())
-    }
-
-    /// Acknowledges quiescence and holds the sequencer until released.
-    async fn pause(&self, guard: BarrierGuard) {
-        info!("sequencer is halting operation");
-        let _ = guard.acknowledged.send(());
-        let _ = guard.released.await;
-        info!("sequencer is resuming operation");
     }
 
     /// Finishes all accepted work, including blocked transactions released by
@@ -287,41 +338,57 @@ impl Sequencer {
         Ok(())
     }
 
-    /// Finalizes the current block: chains its hash, appends it, and notifies
-    /// every executor of the new block boundary.
-    async fn finalize(
-        &mut self,
-        input: BlockInput,
-        submitted: Option<oneshot::Sender<()>>,
-    ) -> Result<()> {
-        let _timer = metrics::time(Operation::FinalizeBlock);
-        let block = match input {
-            BlockInput::Production(mut block) => {
+    async fn finalize(&mut self, input: BlockInput) -> Result<()> {
+        let replay = self.input.mode == Mode::Replay;
+        let timer = metrics::time(Operation::FinalizeBlock);
+        let (block, payload) = match input {
+            BlockInput::Production(payload) => {
+                let mut block = payload;
                 block.parent = self.hasher.parent;
                 block.hash = self.hasher.finalize();
-                Signed::new(block, self.state.signer())
+                (Signed::new(block, self.state.signer()), payload)
             }
             BlockInput::Replay(block) => {
                 if block.parent != self.hasher.parent || block.hash != self.hasher.finalize() {
-                    let err = format!(
+                    return Err(ProcessorError::Internal(format!(
                         "replayed block {} doesn't match the local hash chain",
                         block.slot
-                    );
-                    return Err(ProcessorError::Internal(err));
+                    )));
                 }
-                block
+                (block, block.payload)
             }
         };
 
-        // Finish this block before updating sysvars outside the dependency graph
-        // or executing later transactions in the next block's environment.
+        // Finish this block before any executor moves to the next block's sysvars.
         self.drain().await?;
         self.executors.transition(block.payload)?;
-        self.state.blocks().append(block, self.replay)?;
+        self.state.blocks().append(block, replay)?;
         self.hasher.advance(block.hash);
-        self.slot = self.state.blocks().current_slot();
-        if let Some(submitted) = submitted {
-            let _ = submitted.send(());
+        drop(timer);
+
+        if replay {
+            return Ok(());
+        }
+        self.simulation
+            .send(SimulatorMessage::Block(payload))
+            .await
+            .map_err(|_| Service::TransactionSimulator)?;
+        if matches!(input, BlockInput::Production(_)) {
+            self.checkpoint_or_seal(payload.slot).await?;
+        }
+        Ok(())
+    }
+
+    async fn checkpoint_or_seal(&mut self, slot: Slot) -> Result<()> {
+        let params = self.state.blockstore_params();
+        if params.superblock != 0 && slot.is_multiple_of(params.superblock) {
+            if let Some(sealed) = self.sealed.take() {
+                sealed.await.map_err(|_| Service::LedgerAppender)?;
+            }
+            self.sealed = Some(self.state.finalize_superblock(None)?);
+        } else if params.checkpoint != 0 && slot.is_multiple_of(params.checkpoint) {
+            // SAFETY: executors are drained, and the loop has not admitted the next slot.
+            unsafe { self.state.checkpoint(None) }?;
         }
         Ok(())
     }

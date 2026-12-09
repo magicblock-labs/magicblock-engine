@@ -4,43 +4,57 @@
 //! externally controlled pacing. Compiled only under the `testkit` feature.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
-use derive_more::Deref;
 use keeper::{
     ExecutionRecord,
     builder::KeeperBuilder,
     testkit::{Dirs, SUPERBLOCK, block, keeper_builder, seal_and_archive_with},
 };
-use nucleus::{Slot, config::Authority, ledger::BlockstorePosition, shutdown::ShutdownManager};
+use nucleus::{
+    config::Authority, ledger::BlockstorePosition, runtime::BlockInput, shutdown::ShutdownManager,
+};
 use solana_account::AccountSharedData;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_transaction::TransactionResult;
-use tokio::{sync::mpsc, time};
+use tokio::time;
 
-use crate::{Engine, IntoTransactionView, pacemaker::ExternalBlock};
+use crate::{Engine, ExternalEngine, IntoTransactionView};
+
+/// How a test engine receives block boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pacing {
+    /// Let the engine produce blocks on its timer.
+    Internal,
+    /// Let the test or replicator supply blocks.
+    External,
+}
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Block pacing for a [`TestEngine`].
-pub enum Pacing {
-    /// The test supplies blocks through [`TestEngine::pacer`].
-    External,
-    /// The engine runs its own pacemaker.
-    Internal,
+enum Handle {
+    Internal(Engine),
+    External(ExternalEngine),
 }
 
-/// A running engine plus its deterministic pacing and lifecycle handles.
-#[derive(Deref)]
+/// An engine with test directories and deterministic block controls.
 pub struct TestEngine {
-    #[deref]
-    engine: Engine,
+    engine: Handle,
     shutdown: ShutdownManager,
     authority: Authority,
     dirs: Dirs,
-    pacer: Option<mpsc::Sender<ExternalBlock>>,
-    slot: Slot,
+}
+
+impl Deref for TestEngine {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        match &self.engine {
+            Handle::Internal(engine) => engine,
+            Handle::External(engine) => engine,
+        }
+    }
 }
 
 impl TestEngine {
@@ -69,40 +83,38 @@ impl TestEngine {
         Self::try_from_builder(dirs, builder, pacing).await.unwrap()
     }
 
-    /// Fallible [`Self::from_builder`].
-    pub async fn try_from_builder(
+    async fn try_from_builder(
         dirs: Dirs,
         builder: KeeperBuilder,
         pacing: Pacing,
     ) -> crate::Result<Self> {
         let authority = builder.authority.clone();
-        let (pacer, rx) = match pacing {
-            Pacing::External => {
-                let (tx, rx) = mpsc::channel(64);
-                (Some(tx), Some(rx))
-            }
-            Pacing::Internal => (None, None),
-        };
         let mut shutdown = ShutdownManager::default();
-        let engine = Engine::new(builder, rx, &mut shutdown).await?;
-        let slot = engine.blocks().current_slot();
+        let engine = match pacing {
+            Pacing::Internal => Handle::Internal(Engine::new(builder, &mut shutdown).await?),
+            Pacing::External => {
+                Handle::External(Engine::new_external(builder, &mut shutdown).await?)
+            }
+        };
         Ok(Self {
             engine,
             shutdown,
             authority,
             dirs,
-            pacer,
-            slot,
         })
     }
 
-    /// Cloneable external pacemaker sender for services under test.
+    /// Returns the handle used to submit external block boundaries.
     ///
     /// # Panics
     ///
     /// Panics if the engine is internally paced.
-    pub fn pacer(&self) -> mpsc::Sender<ExternalBlock> {
-        self.pacer.clone().expect("engine is externally paced")
+    #[allow(clippy::panic)]
+    pub fn external(&self) -> &ExternalEngine {
+        match &self.engine {
+            Handle::External(engine) => engine,
+            Handle::Internal(_) => panic!("engine is internally paced"),
+        }
     }
 
     /// Mutable lifecycle manager used to register or await test services.
@@ -119,7 +131,7 @@ impl TestEngine {
 
     /// Full committed account, or `None` when absent/closed.
     pub fn get_account(&self, key: Pubkey) -> Option<AccountSharedData> {
-        self.engine.accounts().loader().read(&key, Clone::clone).unwrap()
+        self.accounts().loader().read(&key, Clone::clone).unwrap()
     }
 
     /// Executes instructions and returns the committed transaction result.
@@ -147,23 +159,20 @@ impl TestEngine {
     /// Panics if the engine is internally paced.
     pub async fn advance(&mut self, n: u64) {
         for _ in 0..n {
-            let (block, submitted) =
-                ExternalBlock::new(nucleus::runtime::BlockInput::Production(block(self.slot)));
-            self.pacer().send(block).await.unwrap();
-            time::timeout(TIMEOUT, submitted)
+            let boundary = BlockInput::Production(block(self.blocks().current_slot()));
+            time::timeout(TIMEOUT, self.external().submit_block(boundary))
                 .await
-                .expect("pacemaker accepts the block in time")
-                .expect("pacemaker reports block submission");
-            self.slot += 1;
+                .expect("sequencer applies the block in time")
+                .expect("sequencer applies the block");
         }
     }
 
     /// Seals the next superblock and waits for its archive and durable rotation.
     pub async fn seal_and_archive(&mut self) -> PathBuf {
-        let boundary = self.slot.next_multiple_of(SUPERBLOCK);
-        let engine = self.engine.clone();
+        let boundary = self.blocks().current_slot().next_multiple_of(SUPERBLOCK);
+        let engine = Engine::clone(self);
         seal_and_archive_with(&engine, || async {
-            while self.slot <= boundary {
+            while self.blocks().current_slot() <= boundary {
                 self.advance(1).await;
             }
         })

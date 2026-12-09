@@ -5,7 +5,7 @@ mod error;
 mod executor;
 mod metrics;
 pub mod sequencer;
-pub mod simulator;
+mod simulator;
 mod svm;
 mod syscalls;
 

@@ -2,7 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use crate::{SequencerMessage, SimulatorMessage, sequencer::Sequencer};
+use crate::{
+    SequencerMessage, SimulatorMessage,
+    sequencer::{Mode, Sequencer},
+};
 use derive_more::Deref;
 use keeper::{
     ResolvedTransaction, TransactionStatus, TransactionView,
@@ -49,12 +52,8 @@ struct Harness {
 }
 
 impl Harness {
-    /// Builds a seeded keeper and wires a sequencer/simulator onto its lifecycle.
-    ///
-    /// `replay` suppresses ledger appends and live notifications, while still
-    /// committing account state and caching execution status.
-    async fn new(replay: bool) -> Self {
-        let (harness, sequencer) = Self::unspawned(replay).await;
+    async fn new(mode: Mode) -> Self {
+        let (harness, sequencer) = Self::unspawned(mode).await;
         sequencer.spawn().unwrap();
         harness
     }
@@ -63,17 +62,11 @@ impl Harness {
     ///
     /// This lets tests fill the execution channel before the sequencer can
     /// consume from it, forcing contention resolution to happen from a backlog.
-    async fn unspawned(replay: bool) -> (Self, Sequencer) {
+    async fn unspawned(mode: Mode) -> (Self, Sequencer) {
         let mut keeper = TestKeeper::new().await;
         let cache = Arc::new(ProgramCache::default());
-        let (sequencer, handle) = Sequencer::new(
-            2,
-            keeper.clone(),
-            cache.clone(),
-            &mut keeper.shutdown,
-            replay,
-        )
-        .unwrap();
+        let (sequencer, handle) =
+            Sequencer::new(2, keeper.clone(), cache.clone(), &mut keeper.shutdown, mode).unwrap();
         (Self { keeper, handle, cache }, sequencer)
     }
 
@@ -104,17 +97,13 @@ impl Harness {
         rx.await.unwrap().expect("simulation resolves").result
     }
 
-    /// Sends the same block transition to execution and simulation services.
-    ///
-    /// Both paths maintain sysvar caches, so block metadata must be delivered to
-    /// both before comparing simulated and committed behavior.
+    /// Submits a block boundary through the sequencer.
     async fn set_block(&self, block: Block) {
         let msg = SequencerMessage::Block {
             block: nucleus::runtime::BlockInput::Production(block),
             tx: None,
         };
         self.handle.execution.send(msg).await.unwrap();
-        self.handle.simulation.send(SimulatorMessage::Block(block)).await.unwrap();
     }
 
     /// Waits for all previously submitted execution work to finish, failing
@@ -138,14 +127,10 @@ impl Harness {
             .expect("executed transaction records a status")
     }
 
-    /// Drops service handles and waits for background tasks to stop.
-    ///
-    /// [`TestKeeper::close`] flushes, so nothing needs flushing here.
+    /// Stops the live sequencer and waits for its terminal storage sync.
     async fn close(self) {
-        let Self { keeper, handle, cache } = self;
-        drop(cache);
-        drop(handle);
-        keeper.close().await;
+        let Self { mut keeper, .. } = self;
+        assert_eq!(keeper.shutdown.terminate().await.exit_code(), 0);
     }
 }
 
@@ -182,7 +167,7 @@ async fn v1_resource_config_is_honored() {
     const EXEC_FAILURE: TransactionError =
         TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete);
 
-    let harness = Harness::new(false).await;
+    let harness = Harness::new(Mode::External).await;
     let payer = harness.signer().pubkey();
     let sign = |output, config| {
         let ix = E::lit(42).compose(output, &[]);
@@ -265,7 +250,7 @@ async fn v1_resource_config_is_honored() {
 // execution commits account state and records transaction status.
 #[tokio::test(flavor = "current_thread")]
 async fn execution_commits_and_simulation_does_not() {
-    let harness = Harness::new(false).await;
+    let harness = Harness::new(Mode::External).await;
     let output = store_v42(&harness, 0, AccountMode::Delegated);
     let input = store_v42(&harness, 40, AccountMode::Delegated);
     let ix = (E::acc(1) + E::lit(2)).compose(output, &[input]);
@@ -290,7 +275,7 @@ async fn execution_commits_and_simulation_does_not() {
 /// Proves a finalized block hashes the canonical signature of an appended transaction.
 #[tokio::test(flavor = "current_thread")]
 async fn block_hash_includes_appended_transaction_signature() {
-    let harness = Harness::new(false).await;
+    let harness = Harness::new(Mode::External).await;
     let parent = harness.blockhash();
     let output = store_v42(&harness, 0, AccountMode::Delegated);
     let (signature, tx) = signed_view(&harness, None, E::lit(42).compose(output, &[]));
@@ -312,7 +297,7 @@ async fn block_hash_includes_appended_transaction_signature() {
 // preserves return-data flow through a committed execution.
 #[tokio::test(flavor = "current_thread")]
 async fn seeded_program_and_recursive_cpi_return_data_work() {
-    let harness = Harness::new(false).await;
+    let harness = Harness::new(Mode::External).await;
     let account = harness
         .accounts()
         .loader()
@@ -421,7 +406,7 @@ async fn block_transition_updates_execution_and_simulation_sysvars() {
             keeper.clone(),
             cache.clone(),
             &mut keeper.shutdown,
-            false,
+            Mode::External,
         )
         .unwrap();
         sequencer.spawn().unwrap();
@@ -505,7 +490,7 @@ async fn block_transition_updates_execution_and_simulation_sysvars() {
 /// Proves replay caches its re-executed status without publishing ledger records.
 #[tokio::test(flavor = "current_thread")]
 async fn replay_mode_commits_state_and_caches_status() {
-    let harness = Harness::new(true).await;
+    let harness = Harness::new(Mode::Replay).await;
     let source = store_v42(&harness, 0, AccountMode::Delegated);
     let recipient = store_v42(&harness, 0, AccountMode::Delegated);
     let source_before = load_v42_lamports(&harness, source).expect("source exists");
@@ -533,7 +518,7 @@ async fn replay_mode_commits_state_and_caches_status() {
         harness.transactions().get(signature).await.unwrap().is_none(),
         "replay does not append a ledger transaction"
     );
-    harness.close().await;
+    harness.keeper.close().await;
 }
 
 // A transaction that runs but fails still commits a status receipt carrying the
@@ -541,7 +526,7 @@ async fn replay_mode_commits_state_and_caches_status() {
 // silently dropped like an unresolvable transaction.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_execution_records_an_error_status() {
-    let harness = Harness::new(false).await;
+    let harness = Harness::new(Mode::External).await;
     let output = store_v42(&harness, 5, AccountMode::Delegated);
     // MIN - 1 overflows the program's checked_sub, so it returns an error before
     // ever writing the output account.
@@ -574,7 +559,7 @@ async fn failed_execution_records_an_error_status() {
 async fn prefilled_same_writable_account_backlog_drains() {
     const TRANSACTIONS: usize = 128;
 
-    let (harness, sequencer) = Harness::unspawned(false).await;
+    let (harness, sequencer) = Harness::unspawned(Mode::External).await;
     let output = store_v42(&harness, 0, AccountMode::Delegated);
     let mut signatures = Vec::with_capacity(TRANSACTIONS);
 
@@ -607,7 +592,7 @@ async fn prefilled_mixed_read_write_contention_stress_drains() {
     const ACCOUNTS: usize = 16;
     const TRANSACTIONS: usize = 512;
 
-    let (harness, sequencer) = Harness::unspawned(false).await;
+    let (harness, sequencer) = Harness::unspawned(Mode::External).await;
     let accounts: Vec<_> = (0..ACCOUNTS)
         .map(|i| store_v42(&harness, i as i64 + 1, AccountMode::Delegated))
         .collect();

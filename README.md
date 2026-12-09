@@ -43,10 +43,11 @@ use engine::Engine;
 use nucleus::shutdown::ShutdownManager;
 
 let mut shutdown = ShutdownManager::default();
-let engine = Engine::new(builder, None, &mut shutdown).await?;
+let engine = Engine::new(builder, &mut shutdown).await?;
 ```
 
-Engine can generate its own block boundaries or follow an external pacer.
+`Engine::new_external` starts an engine without a timer and returns a handle
+that accepts externally supplied block boundaries.
 [Startup and orchestration →](engine/README.md#startup-and-recovery)
 
 ### ⚡ Execute in parallel, or simulate first

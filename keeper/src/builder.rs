@@ -107,6 +107,7 @@ impl KeeperBuilder {
             featureset: ArcSwap::from_pointee(featureset),
             rent: rent.lamports_per_byte.into(),
             epoch_schedule,
+            blockstore: self.blockstore,
             accountsdb,
             ledger,
             caches,

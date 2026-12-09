@@ -1,7 +1,5 @@
 //! Account- and transaction-scoped operation facades.
 
-use std::sync::atomic::Ordering;
-
 use derive_more::Deref;
 use keeper::{AccountLease, ExecutionRecord, ResolvedTransaction, TransactionView};
 use magic_root_interface::{ACCOUNT_CHANGED, MagicRootInstruction, PostFinalize};
@@ -198,9 +196,6 @@ impl<'a> TransactionAccessor<'a> {
 
     /// Resolves and queues work, transferring any reply channel to the sequencer.
     async fn enqueue(self, response: Option<oneshot::Sender<TransactionResult<()>>>) -> Result<()> {
-        if self.engine.terminating.load(Ordering::Acquire) {
-            return Err(EngineError::ShuttingDown);
-        }
         if self.verify {
             transaction::sigverify(&self.transaction)?;
         }
@@ -213,9 +208,6 @@ impl<'a> TransactionAccessor<'a> {
     /// Simulates `transaction` against current state without committing it.
     /// Verifies transaction signatures before queueing only when `sigverify` is true.
     pub async fn simulate(self, sigverify: bool) -> Result<TransactionResult<ExecutionRecord>> {
-        if self.engine.terminating.load(Ordering::Acquire) {
-            return Err(EngineError::ShuttingDown);
-        }
         if sigverify {
             transaction::sigverify(&self.transaction)?;
         }

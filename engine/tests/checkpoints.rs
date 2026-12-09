@@ -1,4 +1,4 @@
-//! Checksum checkpoint scheduling through the production pacemaker and ledger.
+//! Checksum checkpoint scheduling through the production sequencer and ledger.
 
 use engine::testkit::{Pacing, TestEngine};
 use keeper::testkit::{Dirs, keeper_builder};

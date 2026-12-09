@@ -13,8 +13,8 @@ execution verifies signatures. The [processor](../processor/README.md) schedules
 account dependencies and runs SVM workers. [Keeper](../keeper/README.md) coordinates
 account writeback, history, caches, and notifications.
 
-Engine starts these services and the block pacemaker. Local production uses an
-internal timer; followers supply upstream boundaries through an external pacer.
+The sequencer produces local blocks on an internal timer. Followers submit
+upstream block boundaries through the same queue as transactions.
 The processor drains preceding work at each boundary before advancing its Clock
 and blockhash. Pacing, snapshots, and replay therefore share the execution order
 rather than sampling state independently.
@@ -92,16 +92,16 @@ take precedence when both are due. Followers consume upstream boundaries.
 
 ## Shutdown
 
-The host stops ingress and terminates the retained shutdown manager while Engine
-and the async runtime remain alive. Engine closes execution ingress at a terminal
-marker, drains scheduled execution, and holds the barrier while synchronizing storage.
-Work ahead of the marker is processed normally; submissions queued behind it are
-dropped when the sequencer exits, and their execution waiters receive channel errors.
-Waiting sends fail once ingress closes. Queueing acknowledgment is not an execution
-guarantee during shutdown.
-Locally paced engines publish a final block; followers also save volatile state for
-restart. Follower draining follows the [replication boundary](../replicator/README.md#follower-recovery).
+The host calls `ShutdownManager::terminate` while Engine and the async runtime
+remain alive. The manager stops ingress and replication before signalling the
+sequencer. The sequencer stops ticking, closes its execution queue, and drains
+work already queued. Waiting sends fail once the queue closes.
+
+Locally paced engines publish a final block; followers save volatile state for
+restart without producing a block. Follower draining follows the
+[replication boundary](../replicator/README.md#follower-recovery). The manager
+reports the shutdown outcome after services report completion or time out.
 
 The orchestration path is in [startup and replay](src/lib.rs), with ingress in
 [transaction verification](src/transaction.rs), imports in [accessors](src/accessor.rs),
-and boundaries in the [pacemaker](src/pacemaker.rs).
+and boundaries in the [sequencer](../processor/src/sequencer/mod.rs).

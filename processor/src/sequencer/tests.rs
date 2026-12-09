@@ -24,19 +24,21 @@ fn resolved(accounts: &[(Pubkey, bool)]) -> ExecutionRequest {
 
 fn sequencer(tk: &mut TestKeeper) -> Sequencer {
     let state: Arc<Keeper> = tk.clone();
-    let (_tx, rx) = tokio_mpsc::channel(1);
+    let (_tx, requests) = tokio_mpsc::channel(1);
     let (_event_tx, event_rx) = tokio_mpsc::channel(1);
     Sequencer {
-        slot: state.blocks().current_slot(),
         hasher: BlockHasher::new(state.blockhash()),
         state,
         cache: Default::default(),
         simulation: tokio_mpsc::channel(1).0,
         ordering: Default::default(),
-        rx,
+        input: super::SequencerInput {
+            requests,
+            mode: super::Mode::External,
+        },
         executors: Executors::new(Vec::new(), event_rx),
         shutdown: tk.shutdown.handle(Service::Sequencer),
-        replay: false,
+        sealed: None,
     }
 }
 

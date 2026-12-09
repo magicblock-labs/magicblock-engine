@@ -24,7 +24,7 @@ use ledger::{
     schema::Event,
 };
 use nucleus::{
-    config::Authority,
+    config::{Authority, BlockstoreParams},
     ledger::{Block, Checkpoint, Reset, Signed, SuperblockSeal},
 };
 use solana_sysvar::{
@@ -76,6 +76,7 @@ pub struct Keeper {
     rent: AtomicU64,
     /// Local slot-based schedule shared by sysvars and execution.
     epoch_schedule: EpochSchedule,
+    blockstore: BlockstoreParams,
     /// Account state store.
     accountsdb: AccountsDB,
     /// Ledger worker handles and append path.
@@ -224,6 +225,11 @@ impl Keeper {
         }
     }
 
+    /// Returns the configured block and snapshot cadence.
+    pub fn blockstore_params(&self) -> BlockstoreParams {
+        self.blockstore
+    }
+
     /// Returns the informational epoch schedule derived from local superblock configuration.
     pub fn epoch_schedule(&self) -> &EpochSchedule {
         &self.epoch_schedule
@@ -245,6 +251,19 @@ impl Keeper {
             self.archiver.wait();
         }
         result
+    }
+
+    /// Saves volatile accounts when requested and closes durable state.
+    ///
+    /// The caller must quiesce execution before starting terminal synchronization.
+    pub fn shutdown(&self, dump: bool) -> Result<()> {
+        let dumped = if dump {
+            self.accountsdb.dump(None).map_err(KeeperError::from)
+        } else {
+            Ok(())
+        };
+        let synced = self.sync(true);
+        dumped.and(synced)
     }
 
     fn sync_storage(&self, is_final: bool) -> Result<()> {
