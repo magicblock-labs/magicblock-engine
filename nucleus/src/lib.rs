@@ -8,6 +8,9 @@ pub mod config;
 #[cfg(feature = "shutdown")]
 pub mod shutdown;
 
+#[cfg(all(test, feature = "shutdown"))]
+mod tests;
+
 #[cfg(feature = "notifier")]
 pub mod notifier;
 

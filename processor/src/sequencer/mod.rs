@@ -1,10 +1,10 @@
 //! Transaction sequencer: preserves input order for account conflicts and fans
 //! dependency-free transactions out to a pool of executors.
 
-use std::{future::pending, sync::Arc, thread, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 
 use blake3::Hasher;
-use keeper::Keeper;
+use keeper::{Keeper, error::KeeperError};
 use nucleus::{
     Slot,
     ledger::{Block, Signed},
@@ -23,7 +23,7 @@ use tokio::{
     task,
     time::{self, Interval, MissedTickBehavior},
 };
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::{
     ProcessorError, Result, SequencerMessage,
@@ -115,7 +115,6 @@ pub struct Sequencer {
     hasher: BlockHasher,
     /// The executor pool and its availability bookkeeping.
     executors: Executors,
-    shutdown: ShutdownHandle,
     /// The previous seal must rotate the ledger before the next snapshot.
     sealed: Option<oneshot::Receiver<()>>,
 }
@@ -129,8 +128,17 @@ impl Sequencer {
         shutdown: &mut ShutdownManager,
         mode: Mode,
     ) -> Result<(Self, SequencerHandle)> {
-        cache.invalidate();
         let replay = mode == Mode::Replay;
+        let mut hasher = BlockHasher::new(state.blockhash());
+        if !replay {
+            // An interrupted close can leave transactions for the first live block.
+            let signatures = state.ledger().block_signatures().map_err(KeeperError::from)?;
+            for signature in signatures {
+                hasher.update(&signature);
+            }
+        }
+
+        cache.invalidate();
         let count = executors.clamp(1, MAX_EXECUTORS as usize);
         metrics::init();
         let (event_tx, event_rx) = mpsc::channel(count);
@@ -147,11 +155,8 @@ impl Sequencer {
             executors.push(handle);
         }
 
-        let hasher = BlockHasher::new(state.blockhash());
-
         let (execution, requests) = mpsc::channel(1024);
         let simulation = TransactionSimulator::spawn(state.clone(), cache.clone(), shutdown)?;
-        let shutdown = shutdown.handle(Service::Sequencer);
 
         let sequencer = Self {
             state,
@@ -161,7 +166,6 @@ impl Sequencer {
             executors: Executors::new(executors, event_rx),
             input: SequencerInput { requests, mode },
             hasher,
-            shutdown,
             sealed: None,
         };
         let handle = SequencerHandle { execution, simulation };
@@ -170,60 +174,42 @@ impl Sequencer {
     }
 
     /// Moves the sequencer onto its own thread with a current-thread runtime.
-    pub fn spawn(self) -> Result<()> {
+    pub fn spawn(self, shutdown: &mut ShutdownManager) -> Result<()> {
         let runtime = Builder::new_current_thread().enable_time().build()?;
-        thread::Builder::new()
-            .name("transaction-sequencer".into())
-            .spawn(move || runtime.block_on(task::unconstrained(self.run())))?;
+        shutdown.spawn_native(Service::Sequencer, move |shutdown| {
+            runtime.block_on(task::unconstrained(self.run(shutdown)))
+        })?;
         Ok(())
     }
 
-    async fn run(mut self) {
-        let mode = self.input.mode;
-        let internal = mode == Mode::Internal;
-        let result = match self.process().await {
-            Ok(()) if internal => self.close_slot().await,
-            Ok(()) => self.drain().await,
-            Err(error) => Err(error),
-        };
-
-        drop(self.input);
-        self.executors.join();
-        // Startup replay only borrows the storage that live execution will use.
-        let result = if mode != Mode::Replay {
-            // Flush records already produced even if execution failed.
-            result.and(self.state.shutdown(!internal).map_err(Into::into))
-        } else {
-            result
-        };
-        // Release engine storage before reporting completion.
-        drop(self.state);
-        let reason = match result {
+    async fn run(mut self, shutdown: ShutdownHandle) -> ShutdownReason {
+        // Dropping the pool closes dispatch before the manager joins its workers.
+        match self.process(&shutdown).await {
             Ok(()) => ShutdownReason::Signalled,
-            Err(error) => {
-                error!(?error, "sequencer failed, terminating");
-                ShutdownReason::Error(Box::new(error))
+            // The manager gets the actual outcome from the executor's join.
+            Err(ProcessorError::ServiceUnavailable(Service::TransactionExecutor(_))) => {
+                ShutdownReason::Unexpected
             }
-        };
-        self.shutdown.terminate(reason);
+            Err(error) => ShutdownReason::Error(Box::new(error)),
+        }
     }
 
-    async fn process(&mut self) -> Result<()> {
+    async fn process(&mut self, shutdown: &ShutdownHandle) -> Result<()> {
         let mut pacer = Pacer::new(self.input.mode, self.state.blockstore_params().blocktime);
         let mut draining = false;
         loop {
             tokio::select! {
                 biased;
 
-                _ = self.shutdown.signalled(), if !draining => {
+                _ = shutdown.signalled(), if !draining => {
                     self.input.requests.close();
                     draining = true;
-                    continue;
+                    Ok(())
                 }
                 Some(event) = self.executors.events.recv() => self.handle_event(event),
                 _ = pacer.tick(), if !draining => self.close_slot().await,
                 msg = self.input.requests.recv(), if self.accepting() => {
-                    let Some(msg) = msg else { return Ok(()) };
+                    let Some(msg) = msg else { break };
                     match msg {
                         SequencerMessage::Transaction(txn) => self.schedule(txn).await,
                         SequencerMessage::Block { block, tx } => {
@@ -237,6 +223,10 @@ impl Sequencer {
                     }
                 }
             }?;
+        }
+        match self.input.mode {
+            Mode::Internal => self.close_slot().await,
+            Mode::External | Mode::Replay => self.drain().await,
         }
     }
 

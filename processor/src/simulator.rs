@@ -1,7 +1,7 @@
 //! Transaction simulation: executes transactions against current state on
 //! owned account copies, without committing account changes or execution history.
 
-use std::{sync::Arc, thread};
+use std::sync::Arc;
 
 use keeper::{ExecutionRecord, Keeper, ResolvedTransaction};
 use nucleus::{
@@ -14,7 +14,6 @@ use tokio::{
     runtime::Builder,
     sync::mpsc::{self, Receiver, Sender},
 };
-use tracing::debug;
 
 use crate::{Result, Simulation, SimulatorMessage, svm::SvmContext};
 
@@ -25,8 +24,6 @@ pub(crate) struct TransactionSimulator {
     svm: SvmContext,
     /// Durable engine state used for account loads.
     state: Arc<Keeper>,
-    /// Handle used to report cooperative shutdown for this worker.
-    shutdown: ShutdownHandle,
 }
 
 impl TransactionSimulator {
@@ -37,39 +34,27 @@ impl TransactionSimulator {
         shutdown: &mut ShutdownManager,
     ) -> Result<Sender<SimulatorMessage>> {
         let svm = SvmContext::new(&state, cache);
-        let shutdown = shutdown.handle(Service::TransactionSimulator);
         let (tx, rx) = mpsc::channel(16);
-        let executor = Self { rx, svm, state, shutdown };
+        let executor = Self { rx, svm, state };
         let runtime = Builder::new_current_thread().build()?;
-        thread::Builder::new()
-            .name("transaction-simulator".into())
-            .spawn(move || runtime.block_on(executor.run()))?;
+        shutdown.spawn_native(Service::TransactionSimulator, move |shutdown| {
+            runtime.block_on(executor.run(shutdown))
+        })?;
         Ok(tx)
     }
 
-    /// Worker loop: simulates requests and applies block transitions until the
-    /// channel closes, then reports cooperative shutdown.
-    async fn run(mut self) {
+    async fn run(mut self, shutdown: ShutdownHandle) -> ShutdownReason {
         // Mirror the executor: simulated MagicRoot calls authorize against the
         // same authority published on this simulator thread.
         AUTHORITY.set(self.state.authority());
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.shutdown.signalled() => {
-                    break;
-                }
-                msg = self.rx.recv() => {
-                    let Some(msg) = msg else {
-                        break;
-                    };
-                    self.handle_message(msg);
-                }
-            }
+        while let Some(message) = tokio::select! {
+            biased;
+            _ = shutdown.signalled() => None,
+            message = self.rx.recv() => message,
+        } {
+            self.handle_message(message);
         }
-        // Release engine storage before the manager can reopen it.
-        drop(self.state);
-        self.shutdown.terminate(ShutdownReason::Signalled);
+        ShutdownReason::Signalled
     }
 
     fn handle_message(&mut self, msg: SimulatorMessage) {
@@ -93,7 +78,6 @@ impl TransactionSimulator {
         let result =
             ResolvedTransaction::try_new(simulation.transaction, None, &Default::default());
         let Ok(txn) = result else {
-            debug!("simulation rejected: transaction resolution failed");
             let error = Err(TransactionError::InvalidAddressLookupTableData);
             let _ = simulation.response.send(error);
             return;

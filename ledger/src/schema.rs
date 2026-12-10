@@ -145,13 +145,13 @@ pub enum Event {
     Reset(Signed<Reset>),
     /// Publish a checksum checkpoint without rotating or forcing durability.
     Checkpoint(Signed<Checkpoint>),
-    /// Flush pending appends and optionally stop the appender after acknowledging.
+    /// Flush pending appends without stopping the appender.
     Sync {
         /// Receives an acknowledgement after the append state is durable.
         response: oneshot::Sender<()>,
-        /// Whether this is the terminal engine sync.
-        is_final: bool,
     },
+    /// Flush all preceding appends and stop.
+    Shutdown,
 }
 
 /// Raw transaction payload queued for blockstore append.

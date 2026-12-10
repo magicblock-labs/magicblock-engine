@@ -153,8 +153,9 @@ impl TestKeeper {
     /// this, never before.
     pub async fn close(self) -> Dirs {
         let Self { mut shutdown, keeper, dirs } = self;
-        keeper.sync(true).unwrap();
-        shutdown.terminate().await;
+        keeper.spawn_shutdown(&mut shutdown, false);
+        let reason = shutdown.terminate().await;
+        assert_eq!(reason.exit_code(), 0, "{reason:?}");
         dirs
     }
 }
@@ -267,7 +268,7 @@ where
         .await
         .expect("snapshot archives in time")
         .expect("snapshot archive is published");
-    keeper.superblocks().sync(false).expect("superblock seal completes");
+    keeper.superblocks().sync().expect("superblock seal completes");
     archive
 }
 

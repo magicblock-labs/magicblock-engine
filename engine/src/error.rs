@@ -1,5 +1,7 @@
 //! Engine error types.
 
+use std::error::Error;
+
 use agave_transaction_view::result::TransactionViewError;
 use derive_more::From;
 use keeper::error::KeeperError;
@@ -76,6 +78,9 @@ impl From<oneshot::RecvError> for EngineError {
 /// Failures raised while replaying retained ledger entries on startup.
 #[derive(From, thiserror::Error, Debug)]
 pub enum ReplayError {
+    /// A replay worker returned an error.
+    #[error("replay worker failed: {0}")]
+    Worker(#[source] Box<dyn Error + Send + Sync>),
     /// A retained transaction could not be sanitized into a transaction view.
     #[error("transaction sanitization: {0:?}")]
     Sanitization(TransactionViewError),

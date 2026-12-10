@@ -27,6 +27,9 @@ pub enum KeeperError {
     /// A background service is no longer reachable, so the request was dropped.
     #[error("service became unavailable: {0:?}")]
     ServiceUnavailable(Service),
+    /// No ledger reader is listening on the shared request queue.
+    #[error("ledger reader queue closed")]
+    LedgerReadersUnavailable,
     /// Ledger read request failed before a response was received.
     #[error("ledger read request: {0}")]
     LedgerRequest(#[source] LedgerRequestError),
@@ -52,7 +55,7 @@ impl From<SendError<Event>> for KeeperError {
 
 impl From<SendError<ReadRequest>> for KeeperError {
     fn from(_: SendError<ReadRequest>) -> Self {
-        Self::ServiceUnavailable(Service::LedgerReader)
+        Self::LedgerReadersUnavailable
     }
 }
 

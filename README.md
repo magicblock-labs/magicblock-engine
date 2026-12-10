@@ -112,9 +112,10 @@ Source:   allow follower identities → serve retained history
 Follower: trust source authority → replay transactions and block boundaries
 ```
 
-Followers resume from a synchronized position while history is retained. Otherwise,
-snapshot transfer stages state for a host-managed restart. This is execution
-replication, not consensus between peers. [Replication →](replicator/README.md)
+Followers resume from a synchronized position when the source accepts it for
+streaming. A retained snapshot can provide a new starting point through a
+host-managed restart. This is execution replication, not consensus between peers.
+[Replication →](replicator/README.md)
 
 ### 🩹 Drain cleanly and recover on restart
 
@@ -122,9 +123,9 @@ Coordinated shutdown drains scheduled execution and synchronizes storage. Keep
 Engine and the async runtime alive while services finish:
 
 ```rust
-let reason = shutdown.wait().await;
+let _trigger = shutdown.wait().await?;
 // Stop accepting new requests.
-let reason = reason.combine(shutdown.terminate().await);
+let reason = shutdown.terminate().await;
 ```
 
 On restart, Engine validates stored state and, when needed, restores a retained

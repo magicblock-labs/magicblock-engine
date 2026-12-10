@@ -53,8 +53,8 @@ struct Harness {
 
 impl Harness {
     async fn new(mode: Mode) -> Self {
-        let (harness, sequencer) = Self::unspawned(mode).await;
-        sequencer.spawn().unwrap();
+        let (mut harness, sequencer) = Self::unspawned(mode).await;
+        sequencer.spawn(&mut harness.keeper.shutdown).unwrap();
         harness
     }
 
@@ -64,6 +64,9 @@ impl Harness {
     /// consume from it, forcing contention resolution to happen from a backlog.
     async fn unspawned(mode: Mode) -> (Self, Sequencer) {
         let mut keeper = TestKeeper::new().await;
+        if mode != Mode::Replay {
+            keeper.clone().spawn_shutdown(&mut keeper.shutdown, true);
+        }
         let cache = Arc::new(ProgramCache::default());
         let (sequencer, handle) =
             Sequencer::new(2, keeper.clone(), cache.clone(), &mut keeper.shutdown, mode).unwrap();
@@ -401,6 +404,7 @@ async fn block_transition_updates_execution_and_simulation_sysvars() {
             program,
             ProgramCacheEntry::new_builtin((ObserveEpoch::vm, ObserveEpoch::codegen)).into(),
         );
+        keeper.clone().spawn_shutdown(&mut keeper.shutdown, true);
         let (sequencer, handle) = Sequencer::new(
             2,
             keeper.clone(),
@@ -409,7 +413,7 @@ async fn block_transition_updates_execution_and_simulation_sysvars() {
             Mode::External,
         )
         .unwrap();
-        sequencer.spawn().unwrap();
+        sequencer.spawn(&mut keeper.shutdown).unwrap();
         let harness = Harness { keeper, handle, cache };
         let schedule = harness.epoch_schedule();
         let n = schedule.slots_per_epoch;
@@ -559,7 +563,7 @@ async fn failed_execution_records_an_error_status() {
 async fn prefilled_same_writable_account_backlog_drains() {
     const TRANSACTIONS: usize = 128;
 
-    let (harness, sequencer) = Harness::unspawned(Mode::External).await;
+    let (mut harness, sequencer) = Harness::unspawned(Mode::External).await;
     let output = store_v42(&harness, 0, AccountMode::Delegated);
     let mut signatures = Vec::with_capacity(TRANSACTIONS);
 
@@ -570,7 +574,7 @@ async fn prefilled_same_writable_account_backlog_drains() {
         harness.execute(tx).await;
     }
 
-    sequencer.spawn().unwrap();
+    sequencer.spawn(&mut harness.keeper.shutdown).unwrap();
     harness.barrier().await;
 
     assert_eq!(
@@ -592,7 +596,7 @@ async fn prefilled_mixed_read_write_contention_stress_drains() {
     const ACCOUNTS: usize = 16;
     const TRANSACTIONS: usize = 512;
 
-    let (harness, sequencer) = Harness::unspawned(Mode::External).await;
+    let (mut harness, sequencer) = Harness::unspawned(Mode::External).await;
     let accounts: Vec<_> = (0..ACCOUNTS)
         .map(|i| store_v42(&harness, i as i64 + 1, AccountMode::Delegated))
         .collect();
@@ -613,7 +617,7 @@ async fn prefilled_mixed_read_write_contention_stress_drains() {
         harness.execute(tx).await;
     }
 
-    sequencer.spawn().unwrap();
+    sequencer.spawn(&mut harness.keeper.shutdown).unwrap();
     harness.barrier().await;
 
     for signature in signatures {

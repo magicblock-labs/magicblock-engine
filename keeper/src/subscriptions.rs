@@ -166,8 +166,10 @@ impl Subscriptions {
             snapshots: Multicast::new(4, Subscription::Snapshots),
             services: Unicast::new(Subscription::Services),
         });
-        let shutdown = shutdown.handle(Service::SubscriptionsCleanup);
-        tokio::spawn(cleanup(subscriptions.clone(), shutdown));
+        let worker = subscriptions.clone();
+        shutdown.spawn_async(Service::SubscriptionsCleanup, |shutdown| {
+            cleanup(worker, shutdown)
+        });
         subscriptions
     }
 
@@ -358,7 +360,7 @@ impl Signatures {
 }
 
 /// Drops abandoned multicast senders after their receivers are gone.
-async fn cleanup(subscriptions: Arc<Subscriptions>, mut shutdown: ShutdownHandle) {
+async fn cleanup(subscriptions: Arc<Subscriptions>, shutdown: ShutdownHandle) -> ShutdownReason {
     let mut ticker = interval(Duration::from_secs(60));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -371,5 +373,5 @@ async fn cleanup(subscriptions: Arc<Subscriptions>, mut shutdown: ShutdownHandle
             }
         }
     }
-    shutdown.terminate(ShutdownReason::Signalled);
+    ShutdownReason::Signalled
 }

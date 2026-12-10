@@ -402,9 +402,9 @@ impl SuperblockAccessor<'_> {
     }
 
     /// Blocks until every queued append event has been flushed and made durable.
-    pub fn sync(&self, is_final: bool) -> Result<()> {
+    pub fn sync(&self) -> Result<()> {
         let (response, ack) = oneshot::channel();
-        let event = Event::Sync { response, is_final };
+        let event = Event::Sync { response };
         self.keeper.ledger.appender.send(event)?;
         ack.recv().map_err(LedgerRequestError::from).map_err(Into::into)
     }

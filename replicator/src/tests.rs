@@ -10,13 +10,15 @@ use engine::{Engine, testkit::TestEngine};
 use ledger::schema::{Block, Checkpoint, Reset, Signed, StoredBlockstoreEntry, SuperblockSeal};
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
+use v42_calculator_interface::builder::Expr;
+use wincode::io::ReadError;
 
 use crate::{
     ReplicationError, Result,
-    client::{Ingest, IngestExit, ReplicationMessage},
+    client::{BlockEntry, Ingest, IngestExit, Metadata, ReplicationMessage},
 };
 
-/// Sends one encoded record through real ingestion and waits for its outcome.
+/// Sends encoded records through real ingestion and waits for its outcome.
 fn ingest(
     engine: &Engine,
     bytes: &[u8],
@@ -49,9 +51,10 @@ fn ingest(
 }
 
 /// Proves ingestion preserves valid boundary records and rejects tampered
-/// payloads and wrong-key signatures for blocks, seals, resets, and checkpoints.
+/// payloads and wrong-key signatures. A verified batch and its metadata must
+/// stay buffered until the signed block boundary arrives.
 #[tokio::test(flavor = "multi_thread")]
-async fn authenticates_boundary_records() {
+async fn requires_authenticated_boundaries() {
     let engine = TestEngine::new().await;
     let other = Keypair::new();
     for (scenario, signer, tamper) in [
@@ -95,12 +98,17 @@ async fn authenticates_boundary_records() {
             let (message, result) = ingest(&engine, &bytes, &case);
             if scenario == "valid" {
                 let accepted = match message {
-                    Some(ReplicationMessage::Block(block)) => StoredBlockstoreEntry::Block(block),
-                    Some(ReplicationMessage::Superblock(seal)) => {
+                    Some(ReplicationMessage::Block { entries, boundary }) => {
+                        assert!(entries.is_empty());
+                        StoredBlockstoreEntry::Block(boundary)
+                    }
+                    Some(ReplicationMessage::Metadata(Metadata::Superblock(seal))) => {
                         StoredBlockstoreEntry::Superblock(seal)
                     }
-                    Some(ReplicationMessage::Reset(reset)) => StoredBlockstoreEntry::Reset(reset),
-                    Some(ReplicationMessage::Checkpoint(checkpoint)) => {
+                    Some(ReplicationMessage::Metadata(Metadata::Reset(reset))) => {
+                        StoredBlockstoreEntry::Reset(reset)
+                    }
+                    Some(ReplicationMessage::Metadata(Metadata::Checkpoint(checkpoint))) => {
                         StoredBlockstoreEntry::Checkpoint(checkpoint)
                     }
                     _ => panic!("{case}: expected a boundary record"),
@@ -119,5 +127,45 @@ async fn authenticates_boundary_records() {
             }
         }
     }
+    // A full batch must not escape on its own, even after it has been verified.
+    const TRANSACTIONS: usize = 128;
+    let program = Pubkey::new_unique();
+    let mut bytes = Vec::new();
+    for value in 0..TRANSACTIONS {
+        let (_, transaction) = keeper::testkit::signed_view(
+            &engine,
+            None,
+            Expr::lit(value as i64).compose(program, &[]),
+        );
+        let record = StoredBlockstoreEntry::Transaction(transaction.inner_data().as_ref().clone());
+        wincode::serialize_into(&mut bytes, &record).unwrap();
+    }
+    let checkpoint = Signed::new(Checkpoint(7), engine.signer());
+    wincode::serialize_into(&mut bytes, &StoredBlockstoreEntry::Checkpoint(checkpoint)).unwrap();
+    let boundary = Signed::new(Block::new(1, 100), engine.signer());
+    wincode::serialize_into(&mut bytes, &StoredBlockstoreEntry::Block(boundary)).unwrap();
+
+    let truncated = &bytes[..bytes.len() - 1];
+    let (message, result) = ingest(&engine, truncated, "truncated block");
+    assert!(
+        message.is_none(),
+        "neither transactions nor their metadata may escape"
+    );
+    // Wincode reports EOF on a short socket read as ReadSizeLimit.
+    assert!(matches!(
+        result,
+        Ok(IngestExit::Disconnected(ReadError::ReadSizeLimit(_)))
+    ));
+
+    let (message, _) = ingest(&engine, &bytes, "complete block");
+    let Some(ReplicationMessage::Block { entries, boundary: received }) = message else {
+        panic!("the complete block must be handed off together");
+    };
+    assert_eq!(received.payload, boundary.payload);
+    assert!(matches!(entries.as_slice(), [
+        BlockEntry::Transactions(transactions),
+        BlockEntry::Metadata(Metadata::Checkpoint(_)),
+    ] if transactions.len() == TRANSACTIONS));
+
     engine.close().await;
 }

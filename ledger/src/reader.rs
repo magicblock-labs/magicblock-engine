@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufRead, BufReader, Read},
     ops::Range,
     os::unix::fs::FileExt,
     sync::{Arc, atomic::Ordering::Acquire},
@@ -11,10 +12,7 @@ use std::{
 use agave_transaction_view::transaction_view::TransactionView;
 use bitcode::Buffer;
 use flume::Receiver;
-use nucleus::{
-    Slot,
-    shutdown::{ShutdownHandle, ShutdownReason},
-};
+use nucleus::Slot;
 use solana_signature::Signature;
 use tracing::error;
 use wincode::{Error, io::Cursor};
@@ -73,8 +71,8 @@ impl LedgerReader {
         })
     }
 
-    /// Serves requests until every sender has been dropped.
-    pub(crate) fn run(mut self, mut shutdown: ShutdownHandle) {
+    /// Serves requests until the terminal request or the sender disconnects.
+    pub(crate) fn run(mut self) {
         while let Ok(request) = self.rx.recv() {
             match request {
                 ReadRequest::Shutdown => break,
@@ -110,9 +108,6 @@ impl LedgerReader {
                 }
             }
         }
-        // Release ledger ownership before the manager can reopen it.
-        drop(self);
-        shutdown.terminate(ShutdownReason::Signalled);
     }
 
     /// Reads a full transaction and its execution details.
@@ -256,7 +251,7 @@ impl LedgerReader {
             // slot, so only the current block's prefixes need buffering.
             let mut signatures = Vec::new();
             let decoder = &mut self.transaction_decoder;
-            let complete = visit_blockstore(&superblock, |entry| {
+            let complete = visit_blockstore(&superblock, 0, |entry| {
                 use BlockstoreEntry::*;
                 if request.cancelled() || tx.is_closed() {
                     return Ok(false);
@@ -294,7 +289,7 @@ impl LedgerReader {
     fn replay(&mut self, request: &ReplayPayload) -> Result<()> {
         let ReplayParams { superblock, tx } = &request.params;
         for superblock in self.ledger.iter_after(*superblock) {
-            let complete = visit_blockstore(&superblock, |entry| {
+            let complete = visit_blockstore(&superblock, 0, |entry| {
                 if request.cancelled() || tx.is_closed() {
                     return Ok(false);
                 }
@@ -528,17 +523,65 @@ fn signature(transaction: &[u8]) -> Result<Signature> {
 // decoder and decompressor state on that thread for the reader lifetime.
 unsafe impl Send for LedgerReader {}
 
+impl Ledger {
+    /// Reads the first signature of each transaction after the last block boundary.
+    /// Call at startup before accepting new transactions.
+    pub fn block_signatures(&self) -> Result<Vec<Signature>> {
+        let superblock = self
+            .superblock(self.meta.head())
+            .ok_or(LedgerError::Corruption("active superblock missing"))?;
+        // Publishing a block precedes indexing it. Start after the last indexed
+        // boundary, then let the visitor account for any newer boundaries in the file.
+        let slot = superblock.meta.range.end.load(Acquire);
+        let offset = IndexReader::new(&superblock.index)
+            .block_at_or_before(slot)?
+            .map_or(0, |span| span.offset() + span.size());
+
+        let mut signatures = Vec::new();
+        let mut decoder = blockstore::TransactionDecoder::default();
+        visit_blockstore(&superblock, offset, |entry| {
+            match decoder.decode_entry(entry)? {
+                DecodedBlockstoreEntry::Transaction(bytes) => signatures.push(signature(&bytes)?),
+                DecodedBlockstoreEntry::Block(_) => signatures.clear(),
+                _ => {}
+            }
+            Ok(true)
+        })?;
+        Ok(signatures)
+    }
+}
+
+/// A sequential view of a shared file that owns its read offset.
+struct BlockstoreScan<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+impl Read for BlockstoreScan<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(buf, self.offset)?;
+        self.offset += read as u64;
+        Ok(read)
+    }
+}
+
 /// Visits published entries in one superblock until EOF or the visitor stops.
 fn visit_blockstore(
     superblock: &Superblock,
+    offset: u64,
     mut visit: impl FnMut(StoredBlockstoreEntry) -> Result<bool>,
 ) -> Result<bool> {
-    let limit = superblock.meta.cursors.blockstore.load(Acquire);
-    // Replay and startup history scans are serialized; every other reader uses
-    // positional I/O and therefore does not observe this cursor.
-    let mut file = &superblock.blockstore;
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(file.take(limit));
+    let remaining = superblock.blockstore_len().checked_sub(offset).ok_or(
+        LedgerError::Corruption("block index past the published cursor"),
+    )?;
+    if remaining == 0 {
+        return Ok(true);
+    }
+    let scan = BlockstoreScan {
+        file: &superblock.blockstore,
+        offset,
+    };
+    let mut reader = BufReader::new(scan.take(remaining));
     while !reader.fill_buf()?.is_empty() {
         let entry = blockstore::decode(&mut reader).map_err(Error::from)?;
         if !visit(entry)? {

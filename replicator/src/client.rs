@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
     mem,
-    net::{SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     thread::{self, JoinHandle},
 };
 
@@ -10,7 +10,7 @@ use derive_more::Deref;
 use engine::{
     EngineError, ExternalEngine, TransactionAccessor, TransactionVerifier, VerifiedTransaction,
 };
-use flume::{Receiver, Sender, TrySendError};
+use flume::{Receiver, Sender};
 use ledger::{
     Superblock,
     schema::{
@@ -37,70 +37,55 @@ use crate::{
 
 type ReplicationStream = BufReader<TcpStream>;
 
-/// Transaction count that triggers a batch handoff to the async client loop.
-const MAX_BATCH_TRANSACTIONS: usize = 128;
-/// Payload-byte threshold for handing off a batch; one transaction may exceed it.
-const MAX_BATCH_BYTES: usize = 128 * KB;
-
-/// Consecutive transactions batched without crossing a block, seal, reset, or checkpoint.
-#[derive(Default)]
-struct TransactionsBatch {
-    transactions: Vec<Vec<u8>>,
-    bytes: usize,
-}
-
-impl TransactionsBatch {
-    fn push(&mut self, transaction: Vec<u8>) {
-        self.bytes = self.bytes.saturating_add(transaction.len());
-        self.transactions.push(transaction);
-    }
-
-    fn is_full(&self) -> bool {
-        self.transactions.len() >= MAX_BATCH_TRANSACTIONS || self.bytes >= MAX_BATCH_BYTES
-    }
-}
-
-/// Ordered handoff from the blocking decoder to the async client loop.
+/// Complete, authenticated work handed off in stream order.
 pub(crate) enum ReplicationMessage {
-    /// Raw transactions awaiting authority and signature verification.
-    Unverified(Vec<Vec<u8>>),
-    /// Transactions verified by the decoder while the client loop was busy.
-    Verified(Vec<VerifiedTransaction>),
-    /// Block boundary delivered after all preceding transaction batches.
-    Block(Signed<Block>),
-    /// Superblock seal delivered after all preceding transaction batches.
+    Block {
+        entries: Vec<BlockEntry>,
+        boundary: Signed<Block>,
+    },
+    Metadata(Metadata),
+}
+
+pub(crate) enum BlockEntry {
+    Transactions(Vec<VerifiedTransaction>),
+    Metadata(Metadata),
+}
+
+pub(crate) enum Metadata {
     Superblock(Signed<SuperblockSeal>),
-    /// Volatile-state reset delivered after all preceding transaction batches.
     Reset(Signed<Reset>),
-    /// Checksum checkpoint delivered after all preceding transaction batches.
     Checkpoint(Signed<Checkpoint>),
+}
+
+impl Metadata {
+    fn authenticate(self, authority: &Pubkey) -> Result<Self> {
+        let (verified, kind) = match &self {
+            Self::Superblock(record) => (record.verify(authority), "superblock"),
+            Self::Reset(record) => (record.verify(authority), "reset"),
+            Self::Checkpoint(record) => (record.verify(authority), "checkpoint"),
+        };
+        if !verified {
+            return Err(ReplicationError::InvalidSignature(kind));
+        }
+        Ok(self)
+    }
 }
 
 /// Nonterminal exit of the blocking decoder for one connection.
 pub(crate) enum IngestExit {
-    /// The client loop dropped its receiver after reaching a boundary or terminal error.
+    /// The client loop dropped its receiver when stopping or after a terminal error.
     Stopped,
-    /// The transport failed after all decoded entries were handed to the client loop.
+    /// The transport failed; any unhanded block was discarded.
     Disconnected(wincode::io::ReadError),
 }
 
-/// Why the async client loop stopped consuming one connection.
-enum ControlExit {
-    /// Normal shutdown reached and flushed a validated block boundary.
-    Boundary(BlockstorePosition),
-    /// The decoder ended; its join result determines whether to reconnect or fail.
-    HandoffClosed { draining: bool },
-}
-
-/// Decodes one connection and opportunistically verifies bounded transaction batches.
+/// Decodes and authenticates complete blocks on one connection.
 pub(crate) struct Ingest {
     /// Blocking stream for one authenticated connection.
     stream: ReplicationStream,
-    /// Transactions accumulated until a batch threshold or non-transaction record.
-    batch: TransactionsBatch,
     /// Rendezvous handoff preserving decoded stream order.
     tx: Sender<ReplicationMessage>,
-    /// Authority-bound verifier used when the client loop cannot accept raw work.
+    /// Authority-bound verifier used before handing off a complete block.
     verifier: TransactionVerifier,
     /// Configured upstream signer for boundary and reset records.
     authority: Pubkey,
@@ -124,120 +109,109 @@ impl ReplicationClient {
         shutdown: &mut ShutdownManager,
     ) -> Result<()> {
         metrics::init();
-        let shutdown = shutdown.handle(Service::ReplicationClient);
         let client = Self { engine, addr };
         let rt = runtime::Builder::new_current_thread().enable_time().build()?;
-        thread::Builder::new()
-            .name("replication-client".into())
-            .spawn(move || rt.block_on(client.serve(shutdown)))?;
+        shutdown.spawn_native(Service::ReplicationClient, move |stop| {
+            rt.block_on(client.serve(stop))
+        })?;
         Ok(())
     }
 
     /// Reports the terminal client outcome to shutdown management.
-    async fn serve(self, mut shutdown: ShutdownHandle) {
-        let reason = match self.run(&shutdown).await {
+    async fn serve(self, shutdown: ShutdownHandle) -> ShutdownReason {
+        match self.run(&shutdown).await {
             Ok(position) => {
-                info!(?position, "replication stopped at a durable boundary");
+                info!(?position, "replication stopped at a durable cursor");
                 ShutdownReason::Signalled
             }
             Err(ReplicationError::RestartRequired(slot)) => {
                 info!(%slot, "replication client has requested node restart");
                 ShutdownReason::RestartRequired
             }
+            Err(ReplicationError::IngestPanicked) => ShutdownReason::Unexpected,
             Err(error) => ShutdownReason::Error(Box::new(error)),
-        };
-        shutdown.terminate(reason);
+        }
     }
 
-    /// Owns connection recovery and returns success only at a validated block boundary.
-    async fn run(mut self, shutdown: &ShutdownHandle) -> Result<BlockstorePosition> {
-        let (mut barrier, mut position) = self.resume().await?;
-        let mut draining = false;
+    async fn run(self, shutdown: &ShutdownHandle) -> Result<BlockstorePosition> {
         loop {
+            let (barrier, position) = self.resume().await?;
             let stream = tokio::select! {
                 biased;
-                // Offline shutdown can release the resume barrier immediately.
-                // A connected drain must still reach its next block boundary.
-                _ = shutdown.signalled(), if !draining => return Ok(position),
+                _ = shutdown.signalled() => return Ok(position),
                 stream = self.reconnect(position) => stream?,
             };
-            let connected = metrics::client_connection();
             drop(barrier);
+            let connected = metrics::client_connection();
 
+            let socket = stream.get_ref().try_clone()?;
             let (rx, ingest) = Ingest::spawn(stream, self.verifier(), self.authority())?;
-            let control = self.consume(shutdown, &rx).await;
+            let applied = self.consume(shutdown, &rx).await;
+            // Wake ingest whether it was waiting for the handoff or the socket.
             drop(rx);
-            let ingest = ingest.join().map_err(|_| ReplicationError::IngestPanicked)?;
+            let _ = socket.shutdown(Shutdown::Both);
+            let ingest = ingest.join();
             drop(connected);
 
-            draining = match control? {
-                ControlExit::Boundary(position) => return Ok(position),
-                ControlExit::HandoffClosed { draining } => draining,
-            };
-            match ingest? {
-                IngestExit::Disconnected(error) => {
-                    warn!(%error, "replication stream disconnected");
-                    (barrier, position) = self.resume().await?;
-                }
-                IngestExit::Stopped => return Err(ReplicationError::IngestStopped),
+            applied?;
+            if let IngestExit::Disconnected(error) =
+                ingest.map_err(|_| ReplicationError::IngestPanicked)??
+                && !shutdown.requested()
+            {
+                warn!(%error, "replication stream disconnected");
             }
         }
     }
 
-    /// Applies one decoder's ordered stream, draining normal shutdown to the next block.
+    /// Shutdown cannot interrupt an application once the handoff has been accepted.
     async fn consume(
-        &mut self,
+        &self,
         shutdown: &ShutdownHandle,
         rx: &Receiver<ReplicationMessage>,
-    ) -> Result<ControlExit> {
-        let verifier = self.verifier();
-        let mut draining = shutdown.requested();
-        loop {
-            let message = tokio::select! {
-                biased;
-                message = rx.recv_async() => match message {
-                    Ok(message) => message,
-                    Err(_) => return Ok(ControlExit::HandoffClosed { draining }),
-                },
-                _ = shutdown.signalled(), if !draining => {
-                    draining = true;
-                    continue;
-                },
-            };
-            match message {
-                ReplicationMessage::Unverified(batch) => {
-                    self.schedule(verifier.verify(batch)?).await?;
-                }
-                ReplicationMessage::Verified(batch) => self.schedule(batch).await?,
-                ReplicationMessage::Block(block) => {
-                    time::timeout(
-                        IO_TIMEOUT,
-                        self.engine.submit_block(BlockInput::Replay(block)),
-                    )
-                    .await??;
-                    if draining {
-                        let (_guard, position) = self.resume().await?;
-                        return Ok(ControlExit::Boundary(position));
+    ) -> Result<()> {
+        while let Some(message) = tokio::select! {
+            biased;
+            _ = shutdown.signalled() => None,
+            message = rx.recv_async() => message.ok(),
+        } {
+            self.apply(message).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply(&self, message: ReplicationMessage) -> Result<()> {
+        match message {
+            ReplicationMessage::Block { entries, boundary } => {
+                for entry in entries {
+                    match entry {
+                        BlockEntry::Transactions(transactions) => {
+                            self.schedule(transactions).await?
+                        }
+                        BlockEntry::Metadata(metadata) => self.apply_metadata(metadata).await?,
                     }
                 }
-                ReplicationMessage::Superblock(expected) => {
-                    // The original seal arrives after its block. Quiesce before
-                    // validating/exporting, and durably rotate before consuming more.
-                    let _guard = self.engine.barrier().await?;
-                    let sealed = self.engine.finalize_superblock(Some(expected))?;
-                    sealed.await.map_err(EngineError::from)?;
-                }
-                ReplicationMessage::Reset(reset) => {
-                    let _guard = self.engine.barrier().await?;
-                    self.engine.append_reset(reset)?;
-                }
-                ReplicationMessage::Checkpoint(checkpoint) => {
-                    let _guard = self.engine.barrier().await?;
-                    // SAFETY: the execution barrier excludes writes and metadata updates.
-                    unsafe { self.engine.checkpoint(Some(checkpoint)) }?;
-                }
+                self.engine.submit_block(BlockInput::Replay(boundary)).await?;
+                Ok(())
+            }
+            ReplicationMessage::Metadata(metadata) => self.apply_metadata(metadata).await,
+        }
+    }
+
+    async fn apply_metadata(&self, metadata: Metadata) -> Result<()> {
+        let _guard = self.engine.barrier().await?;
+        match metadata {
+            Metadata::Superblock(expected) => {
+                // Durably rotate before applying any more upstream work.
+                let sealed = self.engine.finalize_superblock(Some(expected))?;
+                sealed.await.map_err(EngineError::from)?;
+            }
+            Metadata::Reset(reset) => self.engine.append_reset(reset)?,
+            Metadata::Checkpoint(checkpoint) => {
+                // SAFETY: the barrier excludes account writes and metadata updates.
+                unsafe { self.engine.checkpoint(Some(checkpoint)) }?;
             }
         }
+        Ok(())
     }
 
     /// Schedules a verified batch in stream order.
@@ -250,7 +224,7 @@ impl ReplicationClient {
 
     async fn resume(&self) -> Result<(BarrierHandle, BlockstorePosition)> {
         let guard = self.barrier().await?;
-        self.superblocks().sync(false)?;
+        self.superblocks().sync()?;
         // Resume uses a byte offset in the reconstructed blockstore. The
         // source must serve only history written with the same encoding policy and codec.
         Ok((guard, self.superblocks().position()))
@@ -259,6 +233,10 @@ impl ReplicationClient {
     /// Retries transport establishment from one quiesced durable cursor.
     async fn reconnect(&self, position: BlockstorePosition) -> Result<ReplicationStream> {
         for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
+            if attempt > 1 {
+                let delay = RETRY_DELAY * (attempt - 1) as u32;
+                time::interval_at(time::Instant::now() + delay, delay).tick().await;
+            }
             metrics::client_connection_attempt();
             match self.connect(position) {
                 Ok(stream) => {
@@ -273,8 +251,6 @@ impl ReplicationClient {
                 }
                 Err(error) => return Err(error),
             }
-            let delay = RETRY_DELAY * attempt as u32;
-            time::interval_at(time::Instant::now() + delay, delay).tick().await;
         }
         Err(ReplicationError::ReconnectExhausted)
     }
@@ -316,7 +292,7 @@ impl ReplicationClient {
     }
 
     /// Durably stages a snapshot and records its bootstrap seal.
-    fn stage_snapshot(&self, connection: &mut TcpStream, meta: SnapshotMetadata) -> Result<()> {
+    fn stage_snapshot(&self, connection: &mut impl Read, meta: SnapshotMetadata) -> Result<()> {
         let _timer = metrics::time(Operation::ClientStageSnapshot);
         if !meta.superblock.verify(&self.authority()) {
             return Err(ReplicationError::InvalidSignature("superblock"));
@@ -347,91 +323,67 @@ impl Ingest {
         authority: Pubkey,
     ) -> Result<(Receiver<ReplicationMessage>, JoinHandle<Result<IngestExit>>)> {
         let (tx, rx) = flume::bounded(0);
-        let ingest = Self {
-            stream,
-            batch: Default::default(),
-            tx,
-            verifier,
-            authority,
-        };
+        let ingest = Self { stream, tx, verifier, authority };
         let worker = thread::Builder::new()
             .name("replication-ingest".into())
             .spawn(move || ingest.run())?;
         Ok((rx, worker))
     }
 
-    /// Decodes until transport loss, terminal failure, or the client loop exits.
     fn run(mut self) -> Result<IngestExit> {
         let mut decoder = blockstore::TransactionDecoder::default();
+        let mut entries = Vec::new();
+        let mut transactions = Vec::new();
         loop {
             let entry = match blockstore::decode(&mut self.stream) {
-                Ok(entry) => entry,
+                Ok(entry) => decoder.decode_entry(entry)?,
                 Err(wincode::error::ReadError::Io(error)) => {
-                    if !self.flush()? {
-                        return Ok(IngestExit::Stopped);
-                    }
                     return Ok(IngestExit::Disconnected(error));
                 }
-                Err(error) => {
-                    if !self.flush()? {
-                        return Ok(IngestExit::Stopped);
-                    }
-                    return Err(wincode::Error::from(error).into());
-                }
+                Err(error) => return Err(wincode::Error::from(error).into()),
             };
-            let message = match decoder.decode_entry(entry)? {
+            let metadata = match entry {
                 DecodedBlockstoreEntry::Transaction(transaction) => {
-                    self.batch.push(transaction);
-                    if self.batch.is_full() && !self.flush()? {
+                    transactions.push(transaction);
+                    continue;
+                }
+                DecodedBlockstoreEntry::Block(boundary) => {
+                    if !boundary.verify(&self.authority) {
+                        return Err(ReplicationError::InvalidSignature("block"));
+                    }
+                    self.finish_transactions(&mut entries, &mut transactions)?;
+                    let block = ReplicationMessage::Block {
+                        entries: mem::take(&mut entries),
+                        boundary,
+                    };
+                    if self.tx.send(block).is_err() {
                         return Ok(IngestExit::Stopped);
                     }
                     continue;
                 }
-                DecodedBlockstoreEntry::Block(block) => {
-                    if !block.verify(&self.authority) {
-                        return Err(ReplicationError::InvalidSignature("block"));
-                    }
-                    ReplicationMessage::Block(block)
-                }
-                DecodedBlockstoreEntry::Superblock(seal) => {
-                    if !seal.verify(&self.authority) {
-                        return Err(ReplicationError::InvalidSignature("superblock"));
-                    }
-                    ReplicationMessage::Superblock(seal)
-                }
-                DecodedBlockstoreEntry::Reset(reset) => {
-                    if !reset.verify(&self.authority) {
-                        return Err(ReplicationError::InvalidSignature("reset"));
-                    }
-                    ReplicationMessage::Reset(reset)
-                }
-                DecodedBlockstoreEntry::Checkpoint(checkpoint) => {
-                    if !checkpoint.verify(&self.authority) {
-                        return Err(ReplicationError::InvalidSignature("checkpoint"));
-                    }
-                    ReplicationMessage::Checkpoint(checkpoint)
-                }
+                DecodedBlockstoreEntry::Superblock(record) => Metadata::Superblock(record),
+                DecodedBlockstoreEntry::Reset(record) => Metadata::Reset(record),
+                DecodedBlockstoreEntry::Checkpoint(record) => Metadata::Checkpoint(record),
             };
-            if !self.flush()? || self.tx.send(message).is_err() {
+            let metadata = metadata.authenticate(&self.authority)?;
+            self.finish_transactions(&mut entries, &mut transactions)?;
+            if !entries.is_empty() {
+                entries.push(BlockEntry::Metadata(metadata));
+            } else if self.tx.send(ReplicationMessage::Metadata(metadata)).is_err() {
                 return Ok(IngestExit::Stopped);
             }
         }
     }
 
-    /// Hands raw work to a waiting client loop; otherwise verifies it here before
-    /// blocking on delivery. Both paths preserve transaction and boundary order.
-    fn flush(&mut self) -> Result<bool> {
-        if self.batch.transactions.is_empty() {
-            return Ok(true);
+    fn finish_transactions(
+        &self,
+        entries: &mut Vec<BlockEntry>,
+        transactions: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if !transactions.is_empty() {
+            let verified = self.verifier.verify(mem::take(transactions))?;
+            entries.push(BlockEntry::Transactions(verified));
         }
-        let batch = mem::take(&mut self.batch).transactions;
-        match self.tx.try_send(ReplicationMessage::Unverified(batch)) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(ReplicationMessage::Unverified(batch))) => {
-                let verified = self.verifier.verify(batch)?;
-                Ok(self.tx.send(ReplicationMessage::Verified(verified)).is_ok())
-            }
-            Err(_) => Ok(false),
-        }
+        Ok(())
     }
 }

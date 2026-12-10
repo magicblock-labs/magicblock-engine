@@ -1,28 +1,11 @@
-//! Cooperative shutdown for engine services.
-//!
-//! A [`ShutdownManager`] owns ordered cancellation tokens and a set of
-//! registered service handles. Each service receives a [`ShutdownHandle`],
-//! observes its tier token while running, and reports a [`ShutdownReason`] when
-//! it exits. The manager waits for an OS shutdown signal, internal cancellation,
-//! or service termination, then cancels each tier in order and gives it a
-//! bounded window to stop before moving on.
+//! Cooperative shutdown: a notice starts the stop, a join proves completion.
 
-use std::{
-    error::Error,
-    io, mem,
-    time::{Duration, Instant},
-};
+use std::{error::Error, fmt, future::Future, io, thread, time::Instant};
 
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use oneshot::Sender;
-use tokio::time::timeout;
+use tokio::{sync::mpsc, task};
 use tracing::{error, info, warn};
 
 pub use tokio_util::sync::CancellationToken;
-
-const TIMEOUT: Duration = Duration::from_secs(16);
-
-type HandleFuture = BoxFuture<'static, (Service, ShutdownTier, ShutdownReason)>;
 
 /// Background service tracked by the shutdown manager.
 #[derive(Clone, Copy, Debug)]
@@ -49,12 +32,14 @@ pub enum Service {
     FeeClaim,
     /// Ledger append worker.
     LedgerAppender,
+    /// Sends terminal requests to the ledger appender and readers.
+    LedgerStop,
     /// Ledger index worker.
     LedgerIndexer,
     /// Ledger read worker.
-    LedgerReader,
-    /// Ledger replay worker.
-    LedgerReplayer,
+    LedgerReader(u32),
+    /// Final account and ledger synchronization.
+    Storage,
     /// Transaction scheduler service.
     Sequencer,
     /// Transaction executor worker with its worker index.
@@ -70,159 +55,253 @@ pub enum Service {
 }
 
 impl Service {
-    /// Shutdown tier for this service; lower tiers are stopped first.
-    fn tier(&self) -> ShutdownTier {
+    fn tier(self) -> Tier {
         use Service::*;
         match self {
             Rpc | ChainSyncWorker | ChainSyncWebSocket | ChainSyncGrpc(_) | OnchainSetup
             | TaskScheduler | IntentExecution | UndelegationRequests | FeeClaim
-            | ReplicationClient => ShutdownTier::One,
-            Sequencer => ShutdownTier::Two,
-            // The sequencer finishes producing records before the ledger workers exit.
-            LedgerAppender | LedgerIndexer => ShutdownTier::Three,
-            Metrics => ShutdownTier::Four,
-            _ => ShutdownTier::Four,
+            | ReplicationClient => Tier::Ingress,
+            Sequencer => Tier::Sequencer,
+            TransactionExecutor(_) | TransactionSimulator => Tier::ExecutionWorkers,
+            Storage => Tier::Storage,
+            LedgerAppender | LedgerStop | LedgerIndexer | LedgerReader(_) => Tier::Ledger,
+            Metrics | SubscriptionsCleanup => Tier::Background,
+            ReplicationDispatcher => Tier::Egress,
         }
+    }
+}
+
+impl fmt::Display for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Service::*;
+        let name = match self {
+            ChainSyncWorker => "chain-sync-worker",
+            ChainSyncWebSocket => "chain-sync-websocket",
+            ChainSyncGrpc(id) => return write!(f, "chain-sync-grpc-{id}"),
+            Rpc => "rpc",
+            Metrics => "metrics",
+            OnchainSetup => "onchain-setup",
+            TaskScheduler => "task-scheduler",
+            IntentExecution => "intent-execution",
+            UndelegationRequests => "undelegation-requests",
+            FeeClaim => "fee-claim",
+            LedgerAppender => "ledger-appender",
+            LedgerStop => "ledger-stop",
+            LedgerIndexer => "ledger-indexer",
+            LedgerReader(id) => return write!(f, "ledger-reader-{id}"),
+            Storage => "storage",
+            Sequencer => "transaction-sequencer",
+            TransactionExecutor(id) => return write!(f, "transaction-executor-{id}"),
+            TransactionSimulator => "transaction-simulator",
+            SubscriptionsCleanup => "subscriptions-cleanup",
+            ReplicationDispatcher => "replication-dispatcher",
+            ReplicationClient => "replication-client",
+        };
+        f.write_str(name)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ShutdownTier {
-    One,
-    Two,
-    Three,
-    Four,
+enum Tier {
+    Ingress,
+    Sequencer,
+    ExecutionWorkers,
+    Storage,
+    Ledger,
+    Background,
+    Egress,
 }
 
-impl ShutdownTier {
-    const COUNT: usize = 4;
-    const ORDER: [Self; Self::COUNT] = [Self::One, Self::Two, Self::Three, Self::Four];
+impl Tier {
+    const ORDER: [Self; 7] = [
+        Self::Ingress,
+        Self::Sequencer,
+        Self::ExecutionWorkers,
+        Self::Storage,
+        Self::Ledger,
+        Self::Background,
+        Self::Egress,
+    ];
 }
 
-/// Coordinates graceful shutdown across engine services.
-#[derive(Default)]
+/// What prompted the host to begin shutdown.
+#[derive(Clone, Copy, Debug)]
+pub enum ShutdownTrigger {
+    /// The process received SIGTERM or Ctrl-C.
+    Signal,
+    /// A service exited before coordinated shutdown started.
+    ServiceExited(Service),
+}
+
+/// Owns service lifetimes and joins each tier before signalling the next.
 pub struct ShutdownManager {
-    /// Service cancellation tokens, one per ordered shutdown tier.
-    tokens: [CancellationToken; ShutdownTier::COUNT],
-    /// Registered service termination reports.
-    handles: FuturesUnordered<HandleFuture>,
-    /// Number of services that have not reported termination, by tier.
-    pending: [isize; ShutdownTier::COUNT],
+    tiers: [Services; Tier::ORDER.len()],
+    abort: CancellationToken,
+    exits: mpsc::UnboundedReceiver<Service>,
+    notify: mpsc::UnboundedSender<Service>,
+    outcome: ShutdownReason,
+}
+
+#[derive(Default)]
+struct Services {
+    stop: CancellationToken,
+    tasks: Vec<(Service, Join)>,
+}
+
+enum Join {
+    Native(Option<thread::JoinHandle<ShutdownReason>>),
+    Async(task::JoinHandle<ShutdownReason>),
+}
+
+impl Join {
+    async fn reason(&mut self) -> ShutdownReason {
+        if let Self::Native(handle) = self
+            && let Some(handle) = handle.take()
+        {
+            // Keep the blocking join task in the manager even if its waiter is dropped.
+            *self = Self::Async(task::spawn_blocking(move || {
+                handle.join().unwrap_or_default()
+            }));
+        }
+        match self {
+            Self::Async(handle) => handle.await.unwrap_or_default(),
+            Self::Native(_) => ShutdownReason::Unexpected,
+        }
+    }
+}
+
+struct ExitNotice {
+    service: Service,
+    notify: mpsc::UnboundedSender<Service>,
+}
+
+impl Drop for ExitNotice {
+    fn drop(&mut self) {
+        let _ = self.notify.send(self.service);
+    }
+}
+
+impl Default for ShutdownManager {
+    fn default() -> Self {
+        let (notify, exits) = mpsc::unbounded_channel();
+        Self {
+            tiers: Default::default(),
+            abort: CancellationToken::new(),
+            exits,
+            notify,
+            outcome: ShutdownReason::Signalled,
+        }
+    }
 }
 
 impl ShutdownManager {
-    /// Wait for an OS shutdown signal, internal cancellation, or service failure.
-    pub async fn wait(&mut self) -> ShutdownReason {
+    /// Waits for a stop trigger without consuming any service join result.
+    pub async fn wait(&mut self) -> io::Result<ShutdownTrigger> {
         tokio::select! {
-            result = graceful_shutdown() => {
-                match result {
-                    Ok(()) => {
-                        info!("graceful shutdown has been requested");
-                        ShutdownReason::Signalled
-                    }
-                    Err(error) => ShutdownReason::Error(Box::new(error)),
-                }
-            }
-            Some((service, tier, reason)) = self.handles.next(), if !self.handles.is_empty() => {
-                self.pending(tier, -1);
-                error!(?service, ?reason, "terminated prematurely");
-                reason
+            result = graceful_shutdown() => result.map(|()| ShutdownTrigger::Signal),
+            Some(service) = self.exits.recv() => {
+                warn!(%service, "service exited before shutdown");
+                Ok(ShutdownTrigger::ServiceExited(service))
             }
         }
     }
 
-    /// Cancels services one tier at a time and drains their termination reports.
-    ///
-    /// Each tier gets `TIMEOUT` to report before the next tier is
-    /// cancelled. Already terminated services are skipped by their tier.
+    /// Starts a named native thread and retains its join handle.
+    pub fn spawn_native(
+        &mut self,
+        service: Service,
+        run: impl FnOnce(ShutdownHandle) -> ShutdownReason + Send + 'static,
+    ) -> io::Result<()> {
+        let shutdown = self.handle(service);
+        let notify = self.notify.clone();
+        let task = thread::Builder::new().name(service.to_string()).spawn(move || {
+            let _exit = ExitNotice { service, notify };
+            run(shutdown)
+        })?;
+        self.tiers[service.tier() as usize]
+            .tasks
+            .push((service, Join::Native(Some(task))));
+        Ok(())
+    }
+
+    /// Starts a Tokio service and retains its join handle.
+    pub fn spawn_async<F>(
+        &mut self,
+        service: Service,
+        run: impl FnOnce(ShutdownHandle) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ShutdownReason> + Send + 'static,
+    {
+        let shutdown = self.handle(service);
+        // A task cancelled before its first poll must still report its exit.
+        let exit = ExitNotice {
+            service,
+            notify: self.notify.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let _exit = exit;
+            run(shutdown).await
+        });
+        self.tiers[service.tier() as usize].tasks.push((service, Join::Async(task)));
+    }
+
+    fn handle(&self, service: Service) -> ShutdownHandle {
+        ShutdownHandle {
+            cancel: self.tiers[service.tier() as usize].stop.child_token(),
+            abort: self.abort.clone(),
+        }
+    }
+
+    /// Requests shutdown and waits for actual completion in tier order.
     pub async fn terminate(&mut self) -> ShutdownReason {
-        info!("initiating graceful shutdown of the engine");
         let start = Instant::now();
-        let mut timers = [start; ShutdownTier::COUNT];
-        let mut outcome = ShutdownReason::Signalled;
-        for tier in ShutdownTier::ORDER {
-            timers[tier as usize] = Instant::now();
-            self.tokens[tier as usize].cancel();
-            if self.pending[tier as usize] == 0 {
+        // Once shutdown starts, service outcomes come from their joins.
+        self.exits.close();
+        for tier in Tier::ORDER {
+            let services = &mut self.tiers[tier as usize];
+            if services.tasks.is_empty() {
                 continue;
             }
-            if let Err(e) = timeout(TIMEOUT, self.drain(tier, &timers, &mut outcome)).await {
-                let remaining = self.pending[tier as usize];
-                let elapsed = timers[tier as usize].elapsed();
-                warn!(?tier, remaining, ?elapsed, "shutdown tier timed out");
-                let error = Box::new(io::Error::from(e));
-                outcome = outcome.combine(ShutdownReason::Error(error));
+            let start = Instant::now();
+            info!(
+                ?tier,
+                services = services.tasks.len(),
+                "stopping shutdown tier"
+            );
+            services.stop.cancel();
+            while let Some((service, handle)) = services.tasks.last_mut() {
+                let reason = handle.reason().await;
+                let elapsed = start.elapsed();
+                match &reason {
+                    ShutdownReason::Error(error) => {
+                        error!(?tier, %service, ?elapsed, ?error, "service stopped")
+                    }
+                    ShutdownReason::Unexpected => {
+                        warn!(?tier, %service, ?elapsed, ?reason, "service stopped")
+                    }
+                    _ => info!(?tier, %service, ?elapsed, ?reason, "service stopped"),
+                }
+                let _ = services.tasks.pop();
+                self.outcome = std::mem::take(&mut self.outcome).combine(reason);
             }
+            info!(?tier, elapsed = ?start.elapsed(), "shutdown tier complete");
         }
         info!(elapsed = ?start.elapsed(), "engine shutdown complete");
-        outcome
-    }
-
-    /// Register a service and return its cancellation handle.
-    pub fn handle(&mut self, service: Service) -> ShutdownHandle {
-        let tier = service.tier();
-        let (tx, rx) = oneshot::channel();
-        let fut = async move {
-            let reason = rx.await.unwrap_or_default();
-            (service, tier, reason)
-        };
-        self.handles.push(Box::pin(fut));
-        self.pending(tier, 1);
-        ShutdownHandle {
-            cancel: self.tokens[tier as usize].child_token(),
-            reason: Some(tx),
-        }
-    }
-
-    async fn drain(
-        &mut self,
-        tier: ShutdownTier,
-        timers: &[Instant],
-        outcome: &mut ShutdownReason,
-    ) {
-        while self.pending[tier as usize] != 0 {
-            let Some((service, tier, reason)) = self.handles.next().await else {
-                return;
-            };
-            // Another tier may finish while this one drains; debit its own pending count.
-            self.pending(tier, -1);
-            let elapsed = timers[tier as usize].elapsed();
-            Self::log(service, &reason, elapsed);
-            *outcome = mem::take(outcome).combine(reason);
-        }
-    }
-
-    fn pending(&mut self, tier: ShutdownTier, op: isize) {
-        self.pending[tier as usize] += op;
-    }
-
-    fn log(service: Service, reason: &ShutdownReason, elapsed: Duration) {
-        match reason {
-            ShutdownReason::Unexpected => {
-                warn!(?service, ?elapsed, "terminated unexpectedly")
-            }
-            ShutdownReason::Signalled => {
-                info!(?service, ?elapsed, "terminated gracefully")
-            }
-            ShutdownReason::RestartRequired => {
-                warn!(?service, ?elapsed, "requested a restart")
-            }
-            ShutdownReason::Error(error) => {
-                error!(?service, ?error, ?elapsed, "terminated with error")
-            }
-        }
+        std::mem::replace(&mut self.outcome, ShutdownReason::Signalled)
     }
 }
 
 impl Drop for ShutdownManager {
     fn drop(&mut self) {
-        for token in &self.tokens {
-            token.cancel();
+        self.exits.close();
+        // Mark the abort before waking any tier: none can assume earlier tiers joined.
+        self.abort.cancel();
+        for tier in &self.tiers {
+            tier.stop.cancel();
         }
     }
 }
 
-/// Waits for SIGTERM or Ctrl-C.
 async fn graceful_shutdown() -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
@@ -233,18 +312,25 @@ async fn graceful_shutdown() -> io::Result<()> {
     }
 }
 
-/// Cancellation handle held by a running service.
+/// Read-only stop signal for a managed service.
 pub struct ShutdownHandle {
-    /// Token observed by the running service.
     cancel: CancellationToken,
-    /// One-shot report consumed by the manager when the service exits.
-    reason: Option<Sender<ShutdownReason>>,
+    abort: CancellationToken,
+}
+
+/// What a service can assume when it is signalled to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownSignal {
+    /// The manager reached this tier after joining all earlier tiers.
+    Graceful,
+    /// The manager was dropped without waiting for ordered completion.
+    Abort,
 }
 
 /// Reason reported when a service terminates.
 #[derive(Debug, Default)]
 pub enum ShutdownReason {
-    /// Service handle was dropped without reporting a reason.
+    /// Service ended without returning a reason.
     #[default]
     Unexpected,
     /// Service stopped after being signalled.
@@ -255,13 +341,20 @@ pub enum ShutdownReason {
     RestartRequired,
 }
 
+impl<E: Error + Send + Sync + 'static> From<Result<(), E>> for ShutdownReason {
+    fn from(result: Result<(), E>) -> Self {
+        match result {
+            Ok(()) => Self::Signalled,
+            Err(error) => Self::Error(Box::new(error)),
+        }
+    }
+}
+
 impl ShutdownReason {
     /// Combines independently observed shutdown reasons into one process outcome.
     ///
     /// The first concrete error is retained ahead of an unexpected exit, a
-    /// requested restart, or a clean signal. This lets callers wait for the
-    /// first terminating service, drain every remaining service, and decide the
-    /// process outcome without losing a later failure.
+    /// requested restart, or a clean signal.
     pub fn combine(self, next: Self) -> Self {
         if next.exit_code() > self.exit_code() { next } else { self }
     }
@@ -282,34 +375,23 @@ impl ShutdownReason {
 }
 
 impl ShutdownHandle {
-    /// Request engine shutdown and report this service's termination reason.
-    pub fn terminate(&mut self, reason: ShutdownReason) {
-        self.cancel.cancel();
-        if let Some(tx) = self.reason.take() {
-            let _ = tx.send(reason);
-        };
+    /// Waits until this service is asked to stop.
+    pub async fn signalled(&self) -> ShutdownSignal {
+        self.cancel.cancelled().await;
+        if self.abort.is_cancelled() {
+            ShutdownSignal::Abort
+        } else {
+            ShutdownSignal::Graceful
+        }
     }
 
-    /// Wait until this service's shutdown tier is cancelled.
-    pub async fn signalled(&self) {
-        self.cancel.cancelled().await
-    }
-
-    /// Returns whether this service's shutdown tier has been cancelled.
+    /// Whether this service has been asked to stop.
     pub fn requested(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
-    /// Creates a cancellation token for work owned by this service.
+    /// Creates a cancellation token for child work owned by the service.
     pub fn child(&self) -> CancellationToken {
         self.cancel.child_token()
-    }
-}
-
-impl Drop for ShutdownHandle {
-    fn drop(&mut self) {
-        if let Some(tx) = self.reason.take() {
-            let _ = tx.send(ShutdownReason::Unexpected);
-        };
     }
 }
