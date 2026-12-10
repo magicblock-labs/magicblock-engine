@@ -212,7 +212,7 @@ async fn await_replication(
     assert_eq!(follower.superblocks().position(), expected);
 }
 
-/// Waits until a follower publishes exactly the expected durable cursor.
+/// Waits for ledger publication, which can precede the sequencer's slot update.
 async fn await_position(
     positions: &mut watch::Receiver<BlockstorePosition>,
     expected: BlockstorePosition,
@@ -778,7 +778,7 @@ async fn restart_before_block_boundary_resumes_durable_prefix() {
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
     let closed = leader.sync().await;
-    await_position(&mut positions, closed).await;
+    await_replication(&mut positions, &follower, closed, state, 0).await;
     let open_slot = follower.blocks().current_slot();
 
     let add = |value| (E::acc(1) + E::lit(value)).compose(state, &[state]);

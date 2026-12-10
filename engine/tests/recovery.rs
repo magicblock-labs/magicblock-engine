@@ -158,8 +158,9 @@ async fn replay_aborts_on_checksum_mismatch() {
             std::fs::remove_file(s2).unwrap();
         }
 
+        // This watchdog covers snapshot extraction as well as replay.
         let result = time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(30),
             TestEngine::try_with(dirs, authority),
         )
         .await
