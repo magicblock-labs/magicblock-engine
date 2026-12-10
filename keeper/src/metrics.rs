@@ -12,10 +12,10 @@ use crate::subscriptions::Subscription;
 /// Process-wide keeper metrics registered in the default Prometheus registry.
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
-/// Operation latency histogram recorded in microseconds.
+/// Operation latency histogram recorded in seconds.
 const OPERATION_TIME: MetricSpec = MetricSpec {
-    name: "keeper_operation_duration_micros",
-    help: "Keeper operation duration distribution in microseconds.",
+    name: "keeper_operation_duration_seconds",
+    help: "Keeper operation duration distribution in seconds.",
 };
 /// Account load cache entries.
 const ACCOUNT_CACHE_ENTRIES: MetricSpec = MetricSpec {
@@ -29,22 +29,22 @@ const BLOCK_HASH_CACHE_ENTRIES: MetricSpec = MetricSpec {
 };
 /// Most recently completed snapshot archive size.
 const SNAPSHOT_SIZE: MetricSpec = MetricSpec {
-    name: "keeper_snapshot_size",
+    name: "keeper_snapshot_size_bytes",
     help: "Most recently completed snapshot archive size in bytes.",
 };
 /// Account cache eviction counter.
 const ACCOUNT_CACHE_EVICTIONS: MetricSpec = MetricSpec {
-    name: "keeper_account_cache_evictions",
+    name: "keeper_account_cache_evictions_total",
     help: "Account cache evictions.",
 };
 /// Account resolution conflict counter.
 const ACCOUNT_RESOLUTION_RACES: MetricSpec = MetricSpec {
-    name: "keeper_account_resolution_races",
+    name: "keeper_account_resolution_races_total",
     help: "Account mutation claims that encountered an existing reservation.",
 };
 /// Slow multicast consumer disconnection counter.
 const SLOW_CONSUMER_DISCONNECTS: MetricSpec = MetricSpec {
-    name: "keeper_subscription_slow_consumer_disconnects",
+    name: "keeper_subscription_slow_consumer_disconnects_total",
     help: "Multicast receiver disconnections due to full queues, by subscription type.",
 };
 
@@ -123,7 +123,7 @@ pub(crate) fn slow_consumer_disconnect(subscription: Subscription) {
 
 /// Owns all Prometheus collectors registered by keeper.
 struct Metrics {
-    /// Runtime operation duration and completion counters.
+    /// Operation duration histograms in seconds.
     operations: OperationCounters,
     /// Account cache entry gauge.
     account_cache_entries: IntGauge,

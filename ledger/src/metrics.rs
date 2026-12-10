@@ -10,10 +10,10 @@ use crate::Ledger;
 /// Process-wide ledger metrics registered in the default Prometheus registry.
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
-/// Operation latency histogram recorded in microseconds.
+/// Operation latency histogram recorded in seconds.
 const OPERATION_TIME: MetricSpec = MetricSpec {
-    name: "ledger_operation_duration_micros",
-    help: "Ledger operation duration distribution in microseconds.",
+    name: "ledger_operation_duration_seconds",
+    help: "Ledger operation duration distribution in seconds.",
 };
 /// Transactions waiting for execution metadata in the appender.
 const PENDING_TRANSACTIONS: MetricSpec = MetricSpec {
@@ -32,7 +32,7 @@ const BLOCKS: MetricSpec = MetricSpec {
 };
 /// Active superblock ID from ledger metadata.
 const SUPERBLOCKS: MetricSpec = MetricSpec {
-    name: "ledger_superblocks",
+    name: "ledger_active_superblock_id",
     help: "Active ledger superblock ID, not the number of retained superblocks.",
 };
 
@@ -106,7 +106,7 @@ pub(crate) fn ledger_counts(ledger: &Ledger) {
 
 /// Owns all Prometheus collectors registered by ledger.
 struct Metrics {
-    /// Runtime operation duration and completion counters.
+    /// Operation duration histograms in seconds.
     operations: OperationCounters,
     /// Runtime pending transaction count.
     pending_transactions: IntGauge,
