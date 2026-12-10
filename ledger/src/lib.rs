@@ -18,7 +18,7 @@ use nucleus::{
     shutdown::{Service, ShutdownManager, ShutdownReason},
 };
 use parking_lot::RwLock;
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 use tracing::info;
 
 mod appender;
@@ -41,7 +41,7 @@ use crate::{
     index::Index,
     indexer::{IndexerHandle, LedgerIndexer},
     reader::LedgerReader,
-    request::ReaderSender,
+    request::{ReadRequest, ReaderSender},
     schema::Event,
     storage::{LedgerMeta, MetaMap, SuperblockMeta},
 };
@@ -73,7 +73,9 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Opens ledger files and indexes, then starts appender, indexer, and reader services.
+    /// Opens ledger files and starts appender, indexer, and reader services.
+    ///
+    /// Call from a Tokio runtime, which sends the ledger workers' stop requests.
     pub fn init(
         directory: impl AsRef<Path>,
         size_limit: u64,
@@ -82,30 +84,36 @@ impl Ledger {
         let directory = directory.as_ref().to_owned();
         let ledger = Arc::new(Self::new(directory, size_limit)?);
         metrics::init(&ledger);
-        let (appender_tx, rx) = flume::bounded(APPENDER_QUEUE_CAPACITY);
-        let (position, _) = broadcast::channel(256);
+        let (appender_tx, append_rx) = flume::bounded(APPENDER_QUEUE_CAPACITY);
+        let (reader_tx, read_rx) = flume::bounded(READER_QUEUE_CAPACITY);
+        let (publish_position, positions) = watch::channel(ledger.published_position());
         let (index_tx, index_rx) = flume::bounded(INDEXER_QUEUE_CAPACITY);
-        let mut index_sh = shutdown.handle(Service::LedgerIndexer);
         let indexer = LedgerIndexer::new(ledger.clone(), index_rx)?;
-        thread::Builder::new().name("ledger-indexer".into()).spawn(move || {
-            let reason = match indexer.run() {
-                Ok(()) => ShutdownReason::Signalled,
-                Err(error) => ShutdownReason::Error(Box::new(error)),
-            };
-            index_sh.terminate(reason);
+        shutdown.spawn_native(Service::LedgerIndexer, move |_| indexer.run().into())?;
+        // Register the stop owner first so a partial startup can still shut down.
+        let appends = appender_tx.clone();
+        let reads = reader_tx.clone();
+        shutdown.spawn_async(Service::LedgerStop, move |stop| async move {
+            stop.signalled().await;
+            // Closed queues already have no workers to stop; their joins report why.
+            let _ = appends.send_async(Event::Shutdown).await;
+            for _ in 0..reads.receiver_count() {
+                if reads.send_async(ReadRequest::Shutdown).await.is_err() {
+                    break;
+                }
+            }
+            ShutdownReason::Signalled
+        });
+        let appender_ledger = ledger.clone();
+        shutdown.spawn_native(Service::LedgerAppender, move |_| {
+            LedgerAppender::run(
+                appender_ledger,
+                append_rx,
+                publish_position,
+                IndexerHandle::new(index_tx),
+            )
+            .into()
         })?;
-        let indexer = IndexerHandle::new(index_tx);
-        let mut sh = shutdown.handle(Service::LedgerAppender);
-        let aledger = ledger.clone();
-        let aposition = position.clone();
-        thread::Builder::new().name("ledger-appender".into()).spawn(move || {
-            let reason = match LedgerAppender::run(aledger, rx, aposition, indexer) {
-                Ok(()) => ShutdownReason::Signalled,
-                Err(error) => ShutdownReason::Error(Box::new(error)),
-            };
-            sh.terminate(reason);
-        })?;
-        let (reader_tx, rx) = flume::bounded(READER_QUEUE_CAPACITY);
 
         #[cfg(not(feature = "testkit"))]
         let readers = num_cpus::get() as u32;
@@ -113,18 +121,18 @@ impl Ledger {
         let readers = 1;
 
         for id in 0..readers {
-            let sh = shutdown.handle(Service::LedgerReader);
-            let reader = LedgerReader::new(ledger.clone(), rx.clone())?;
-            thread::Builder::new()
-                .name(format!("ledger-reader-{id}"))
-                .spawn(|| reader.run(sh))?;
+            let reader = LedgerReader::new(ledger.clone(), read_rx.clone())?;
+            shutdown.spawn_native(Service::LedgerReader(id), move |_| {
+                reader.run();
+                ShutdownReason::Signalled
+            })?;
         }
         info!(readers, "initialized ledger");
         Ok(LedgerHandle {
             ledger,
             reader: reader_tx,
             appender: appender_tx,
-            position,
+            positions,
         })
     }
 
@@ -154,13 +162,21 @@ impl Ledger {
 
     /// Blockstore write offset of a retained superblock, `None` when it is not retained.
     pub fn cursor(&self, superblock: u64) -> Option<u64> {
-        if !self.meta.superblocks().contains(&superblock) {
+        self.superblock(superblock).map(|superblock| superblock.blockstore_len())
+    }
+
+    /// Pins the files and metadata for a retained superblock, even if it is pruned later.
+    pub fn superblock(&self, id: u64) -> Option<Arc<Superblock>> {
+        if !self.meta.superblocks().contains(&id) {
             return None;
         }
-        self.superblocks
-            .read()
-            .get(&superblock)
-            .map(|superblock| superblock.meta.cursors.blockstore.load(Acquire))
+        self.superblocks.read().get(&id).cloned()
+    }
+
+    fn published_position(&self) -> BlockstorePosition {
+        let superblock = self.meta.head();
+        let offset = self.cursor(superblock).unwrap_or_default();
+        BlockstorePosition { superblock, offset }
     }
 
     /// Iterates retained superblocks after `superblock` through the active head,
@@ -266,9 +282,8 @@ pub struct LedgerHandle {
     pub reader: ReaderSender,
     /// Append event queue consumed by the appender worker.
     pub appender: flume::Sender<Event>,
-    /// Blockstore position broadcast after committed blocks and rotations, so
-    /// replication can stream bytes and follow successor boundaries.
-    pub position: broadcast::Sender<BlockstorePosition>,
+    /// Latest published blockstore position. Only the appender owns the sender.
+    positions: watch::Receiver<BlockstorePosition>,
 }
 
 impl LedgerHandle {
@@ -284,9 +299,14 @@ impl LedgerHandle {
 
     /// Position of the next byte to append: active superblock plus its published cursor.
     pub fn position(&self) -> BlockstorePosition {
-        let superblock = self.head();
-        let offset = self.cursor(superblock).unwrap_or_default();
-        BlockstorePosition { superblock, offset }
+        *self.positions.borrow()
+    }
+
+    /// Watches the latest published cursor until the appender exits.
+    pub fn subscribe_positions(&self) -> watch::Receiver<BlockstorePosition> {
+        let mut positions = self.positions.clone();
+        positions.mark_unchanged();
+        positions
     }
 }
 
@@ -314,6 +334,11 @@ struct ValidatedSuperblockMeta {
 }
 
 impl Superblock {
+    /// Published length of the blockstore, excluding preallocated file padding.
+    pub fn blockstore_len(&self) -> u64 {
+        self.meta.cursors.blockstore.load(Acquire)
+    }
+
     /// Canonical directory and keyspace name for one superblock.
     fn name(id: u64) -> String {
         format!("superblock-{id:0>9}")

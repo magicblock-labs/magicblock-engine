@@ -26,6 +26,7 @@ use ledger::{
 use nucleus::{
     config::{Authority, BlockstoreParams},
     ledger::{Block, Checkpoint, Reset, Signed, SuperblockSeal},
+    shutdown::{Service, ShutdownManager, ShutdownReason, ShutdownSignal},
 };
 use solana_sysvar::{
     clock::Clock, epoch_schedule::EpochSchedule, rent::Rent, slot_hashes::SysvarId,
@@ -240,40 +241,33 @@ impl Keeper {
         clock(&self.epoch_schedule, block)
     }
 
-    /// Waits for queued ledger work to become durable, then synchronously
-    /// flushes persisted account storage. Volatile accounts are not serialized.
-    ///
-    /// A final sync closes the ledger readers and appender, then joins the
-    /// snapshot worker. The caller must prevent new exports before starting it.
-    pub fn sync(&self, is_final: bool) -> Result<()> {
-        let result = self.sync_storage(is_final);
-        if is_final {
-            self.archiver.wait();
-        }
-        result
+    /// Flushes queued ledger work and then persisted accounts.
+    pub fn sync(&self) -> Result<()> {
+        self.superblocks().sync()?;
+        self.accountsdb.flush(true).map_err(Into::into)
     }
 
-    /// Saves volatile accounts when requested and closes durable state.
-    ///
-    /// The caller must quiesce execution before starting terminal synchronization.
-    pub fn shutdown(&self, dump: bool) -> Result<()> {
+    /// Registers final storage synchronization after the execution workers stop.
+    pub fn spawn_shutdown(self: &Arc<Self>, shutdown: &mut ShutdownManager, dump: bool) {
+        let state = self.clone();
+        shutdown.spawn_async(Service::Storage, move |shutdown| async move {
+            if shutdown.signalled().await == ShutdownSignal::Abort {
+                return ShutdownReason::Signalled;
+            }
+            state.shutdown(dump).into()
+        });
+    }
+
+    fn shutdown(&self, dump: bool) -> Result<()> {
         let dumped = if dump {
             self.accountsdb.dump(None).map_err(KeeperError::from)
         } else {
             Ok(())
         };
-        let synced = self.sync(true);
+        // Fence the ledger before flushing accounts; the Ledger tier owns stopping it.
+        let synced = self.sync();
+        self.archiver.wait();
         dumped.and(synced)
-    }
-
-    fn sync_storage(&self, is_final: bool) -> Result<()> {
-        if is_final {
-            for _ in 0..self.ledger.reader.receiver_count() {
-                self.ledger.reader.send(ReadRequest::Shutdown)?;
-            }
-        }
-        self.superblocks().sync(is_final)?;
-        self.accountsdb.flush(true).map_err(Into::into)
     }
 
     /// Appends a startup reset establishing rent and Engine-default features,

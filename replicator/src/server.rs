@@ -1,15 +1,18 @@
 use std::{
     fs::File,
-    io::Write,
+    io,
     net::{SocketAddr, TcpStream},
     sync::Arc,
 };
 
 use derive_more::Deref;
 use engine::Engine;
+use ledger::Superblock;
 use nucleus::{
     ledger::{ACCOUNTSDB_SNAPSHOT_FILE, BlockstorePosition},
-    shutdown::{CancellationToken, Service, ShutdownHandle, ShutdownManager, ShutdownReason},
+    shutdown::{
+        CancellationToken, Service, ShutdownHandle, ShutdownManager, ShutdownReason, ShutdownSignal,
+    },
 };
 use scc::HashMap;
 use solana_keypair::Signer;
@@ -17,10 +20,10 @@ use solana_pubkey::Pubkey;
 use tokio::{
     net::{TcpListener, TcpStream as AsyncTcpStream},
     runtime,
-    sync::broadcast,
+    sync::watch,
     task::JoinSet,
 };
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     IO_TIMEOUT, ReplicationError, Result,
@@ -39,9 +42,7 @@ pub struct ReplicationDispatcher {
     /// List of follower identities permitted to replicate.
     allowed: Arc<HashMap<Pubkey, Arc<()>>>,
     /// Connection workers retained until they have released their resources.
-    workers: JoinSet<()>,
-    /// Cancels acceptance and reports termination after all workers finish.
-    shutdown: ShutdownHandle,
+    workers: JoinSet<ShutdownReason>,
 }
 
 /// Serves one follower from its requested durable cursor onward.
@@ -49,25 +50,22 @@ pub struct ReplicationDispatcher {
 struct ReplicationServer {
     /// Blocking, timeout-bounded socket to the follower.
     connection: TcpStream,
-    /// Cursor of the next byte owed to the follower.
-    position: ReplicationPosition,
+    /// Stops transfers when there won't be an appender EOF to drain to.
+    abort: CancellationToken,
+    /// Latest published cursor; closes after the appender's final sync.
+    updates: watch::Receiver<BlockstorePosition>,
     /// Engine whose local signer authenticates responses and whose ledger is served.
     #[deref]
     engine: Engine,
     /// Allowed follower identities and their active-stream reservations.
     allowed: Arc<HashMap<Pubkey, Arc<()>>>,
-    /// Fires when the dispatcher shuts down.
-    cancellation: CancellationToken,
 }
 
-/// Open blockstore and cursor from which the next byte must be sent.
-struct ReplicationPosition {
-    /// Open blockstore file for `current.superblock`.
+/// Holds the open files and published end of the segment being sent, even across pruning.
+struct Transfer {
+    superblock: Arc<Superblock>,
     blockstore: File,
-    /// Durable-cursor updates broadcast by the appender.
-    stream: broadcast::Receiver<BlockstorePosition>,
-    /// Position of the next byte to send.
-    current: BlockstorePosition,
+    offset: u64,
 }
 
 /// Initial transfer selected after validating the follower cursor.
@@ -75,7 +73,7 @@ enum ReplicationAction {
     /// Send a full accountsdb snapshot; the follower restarts from it.
     Snapshot { archive: File, meta: SnapshotMetadata },
     /// Resume the blockstore stream from a still-retained cursor.
-    Stream { from: BlockstorePosition, blockstore: File },
+    Stream(Transfer),
 }
 
 impl ReplicationDispatcher {
@@ -91,78 +89,98 @@ impl ReplicationDispatcher {
             warn!("dispatcher is disabled: node cannot act as replication relay");
             return Ok(());
         }
-        let listener = TcpListener::bind(addr).await?;
-        let shutdown = shutdown.handle(Service::ReplicationDispatcher);
+        let listener = TcpListener::bind(addr).await?.into_std()?;
+        // Transfers wait for ledger EOF. They must not occupy the blocking pool
+        // that the shutdown manager uses to join the ledger workers.
+        let runtime = runtime::Builder::new_current_thread().enable_io().build()?;
+        let listener = {
+            let _entered = runtime.enter();
+            TcpListener::from_std(listener)?
+        };
         let allowed = Arc::new(allowed.iter().map(|&identity| (identity, Arc::new(()))).collect());
         let service = Self {
             listener,
             engine,
             allowed,
             workers: JoinSet::new(),
-            shutdown,
         };
-        tokio::spawn(service.run());
+        shutdown.spawn_native(Service::ReplicationDispatcher, move |stop| {
+            runtime.block_on(service.run(stop))
+        })?;
         info!(%addr, "replication dispatcher started");
         Ok(())
     }
 
     /// Accepts until cancellation, reaping completed workers as connections finish.
-    async fn run(mut self) {
-        loop {
+    async fn run(mut self, shutdown: ShutdownHandle) -> ShutdownReason {
+        let abort = CancellationToken::new();
+        let _abort_on_drop = abort.clone().drop_guard();
+        let updates = self.engine.ledger().subscribe_positions();
+        let mut reason = ShutdownReason::Signalled;
+        let signal = loop {
             tokio::select! {
                 biased;
-                _ = self.shutdown.signalled() => break,
-                Some(result) = self.workers.join_next(), if !self.workers.is_empty() => {
-                    if let Err(error) = result {
-                        warn!(?error, "replication worker failed");
-                    }
-                }
+                signal = shutdown.signalled() => break signal,
+                Some(result) = self.workers.join_next() => {
+                    reason = reason.combine(result.unwrap_or_default());
+                },
                 result = self.listener.accept() => match result {
                     Ok((stream, peer)) => {
-                        if let Err(error) = self.dispatch(stream, peer) {
+                        if let Err(error) = self.dispatch(stream, peer, updates.clone(), abort.clone()) {
                             warn!(%peer, ?error, "failed to dispatch replication connection");
                         }
                     }
                     Err(error) => warn!(?error, "failed to accept replication connection"),
                 }
             }
-        }
-        // Release owned resources before reporting service termination.
+        };
         drop(self.listener);
-        while let Some(result) = self.workers.join_next().await {
-            if let Err(error) = result {
-                warn!(?error, "replication worker failed");
-            }
+        // A dispatcher stopped independently of the appender cannot wait for EOF.
+        if signal == ShutdownSignal::Abort || updates.has_changed().is_ok() {
+            abort.cancel();
         }
-        drop(self.engine);
-        self.shutdown.terminate(ShutdownReason::Signalled);
+        while let Some(result) = self.workers.join_next().await {
+            reason = reason.combine(result.unwrap_or_default());
+        }
+        reason
     }
 
     /// Converts the accepted async socket into a blocking, timeout-bounded stream
     /// and tracks its blocking transfer worker until completion.
-    fn dispatch(&mut self, stream: AsyncTcpStream, peer: SocketAddr) -> Result<()> {
+    fn dispatch(
+        &mut self,
+        stream: AsyncTcpStream,
+        peer: SocketAddr,
+        updates: watch::Receiver<BlockstorePosition>,
+        abort: CancellationToken,
+    ) -> Result<()> {
+        if updates.has_changed().is_err() {
+            return Ok(());
+        }
         let connection = stream.into_std()?;
         connection.set_nonblocking(false)?;
         connection.set_read_timeout(Some(IO_TIMEOUT))?;
         connection.set_write_timeout(Some(IO_TIMEOUT))?;
-        let engine = self.engine.clone();
-        // Subscribe before sampling so racing cursor updates remain queued.
-        let stream = engine.ledger().position.subscribe();
-        let current = engine.ledger().position();
-        let blockstore = blockstore(&engine, current.superblock)?;
-        let position = ReplicationPosition { stream, current, blockstore };
-        let server = ReplicationServer {
+        let mut server = ReplicationServer {
             connection,
-            position,
-            engine,
+            abort,
+            updates,
+            engine: self.engine.clone(),
             allowed: self.allowed.clone(),
-            cancellation: self.shutdown.child(),
         };
-        let runtime = runtime::Builder::new_current_thread().build()?;
+        let runtime = runtime::Handle::current();
         self.workers.spawn_blocking(move || {
             let _connection = metrics::server_connection();
-            if let Err(error) = runtime.block_on(server.run()) {
-                warn!(%peer, %error, "replication connection failed");
+            let Err(error) = runtime.block_on(server.run()) else {
+                return ShutdownReason::Signalled;
+            };
+            // Count failures while draining, not failures that the dispatcher happened to reap late.
+            let draining = server.updates.has_changed().is_err();
+            warn!(%peer, %error, "replication connection failed");
+            if draining {
+                ShutdownReason::Error(Box::new(error))
+            } else {
+                ShutdownReason::Signalled
             }
         });
         Ok(())
@@ -170,10 +188,8 @@ impl ReplicationDispatcher {
 }
 
 impl ReplicationServer {
-    /// Negotiates an initial transfer, catches up immediately, then follows durable cursors.
-    async fn run(mut self) -> Result<()> {
-        // Cursor updates arrive at every block and write new durable bytes. Those writes
-        // detect peer disconnects, exit this worker, and release its identity lease.
+    /// Negotiates the transfer, then follows published cursors until EOF or abort.
+    async fn run(&mut self) -> Result<()> {
         let (action, _lease) = match self.handshake() {
             Ok(handshake) => handshake,
             Err(error) => {
@@ -187,44 +203,35 @@ impl ReplicationServer {
             }
         };
 
-        match action {
+        let mut transfer = match action {
             ReplicationAction::Snapshot { mut archive, meta } => {
                 let _timer = metrics::time(Operation::ServerSendSnapshot);
                 info!(?meta, "sending replication snapshot");
                 let response = HandshakeResponse::Snapshot(meta);
                 self.respond(response)?;
                 send_range(&mut archive, &mut self.connection, 0, meta.len)?;
-                self.connection.flush()?;
                 return Ok(());
             }
-            ReplicationAction::Stream { from, blockstore } => {
-                let response = HandshakeResponse::Stream(self.position.current);
-                self.respond(response)?;
-                self.position.current = from;
-                self.position.blockstore = blockstore;
-                let through = self.ledger().position();
-                self.advance(through)?;
-                info!(?from, ?through, "replication caught up");
+            ReplicationAction::Stream(transfer) => {
+                let current = *self.updates.borrow();
+                self.respond(HandshakeResponse::Stream(current))?;
+                // Catch-up is the first iteration of the same loop as the live tail.
+                self.updates.mark_changed();
+                transfer
             }
-        }
+        };
 
         loop {
             tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => return Ok(()),
-                result = self.position.stream.recv() => match result {
-                    Ok(position) => self.advance(position)?,
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        let position = self.ledger().position();
-                        // Cursors are cumulative; advancing to latest covers skipped updates.
-                        warn!(skipped, ?position, "replication cursor lagged");
-                        metrics::server_cursor_updates_skipped(skipped);
-                        self.advance(position)?;
+                _ = self.abort.cancelled() => return Ok(()),
+                result = self.updates.changed() => {
+                    // The last published cursor is delivered even if the appender has exited.
+                    if result.is_err() {
+                        return Ok(());
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        error!("ledger position stream closed unexpectedly");
-                        return Err(ReplicationError::CursorStreamClosed);
-                    }
+                    let through = *self.updates.borrow_and_update();
+                    self.advance(&mut transfer, through)?;
                 }
             }
         }
@@ -247,78 +254,63 @@ impl ReplicationServer {
         let lease = self.reserve(handshake.identity)?;
 
         let requested = handshake.payload.position;
-        if requested > self.position.current {
+        if requested > *self.updates.borrow() {
             return Err(ReplicationError::PositionNotFound(requested));
         }
-        // Migrated leaders require followers to wait externally for the first snapshot:
-        // replay cannot restore accounts imported before recording began.
-        if requested.superblock == 1 {
-            match self.snapshot() {
-                Ok(action) => return Ok((action, lease)),
-                Err(ReplicationError::SnapshotUnavailable) => {}
-                Err(error) => return Err(error),
-            }
+        let superblock = self.ledger().superblock(requested.superblock);
+        // Prefer a snapshot for fresh followers: migrated accounts might not be in the log.
+        if (requested.superblock == 1 || superblock.is_none())
+            && let Some(snapshot) = self.snapshot()?
+        {
+            return Ok((snapshot, lease));
         }
-        let action = match self.ledger().cursor(requested.superblock) {
-            Some(end) if requested.offset <= end => ReplicationAction::Stream {
-                from: requested,
-                blockstore: blockstore(self, requested.superblock)?,
-            },
-            Some(_) => return Err(ReplicationError::PositionNotFound(requested)),
-            None => self.snapshot()?,
-        };
+        let superblock = superblock.ok_or(ReplicationError::SnapshotUnavailable)?;
+        if requested.offset > superblock.blockstore_len() {
+            return Err(ReplicationError::PositionNotFound(requested));
+        }
+        let action = ReplicationAction::Stream(Transfer::new(superblock, requested.offset)?);
         Ok((action, lease))
     }
 
     /// Falls back to the newest retained superblock that has a staged accountsdb
     /// snapshot, used when the follower's cursor is no longer streamable.
-    fn snapshot(&self) -> Result<ReplicationAction> {
+    fn snapshot(&self) -> Result<Option<ReplicationAction>> {
         for superblock in self.ledger().iter() {
             let path = superblock.directory.join(ACCOUNTSDB_SNAPSHOT_FILE);
-            if !path.exists() {
-                continue;
-            }
-            let archive = File::open(path)?;
+            let archive = match File::open(path) {
+                Ok(archive) => archive,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             let meta = SnapshotMetadata {
                 len: archive.metadata()?.len(),
                 // Successor archives carry the predecessor seal metadata.
                 superblock: superblock.seal(),
             };
-            return Ok(ReplicationAction::Snapshot { archive, meta });
+            return Ok(Some(ReplicationAction::Snapshot { archive, meta }));
         }
-        Err(ReplicationError::SnapshotUnavailable)
+        Ok(None)
     }
 
     /// Sends every durable byte between the current cursor and `target`.
-    fn advance(&mut self, target: BlockstorePosition) -> Result<()> {
+    fn advance(&mut self, transfer: &mut Transfer, target: BlockstorePosition) -> Result<()> {
         let _timer = metrics::time(Operation::ServerAdvance);
-        if target <= self.position.current {
+        if target <= transfer.position() {
             return Ok(());
         }
-        while self.position.current.superblock < target.superblock {
-            let end = self
+        while transfer.superblock.id < target.superblock {
+            transfer.send(&mut self.connection, transfer.superblock.blockstore_len())?;
+            let next = BlockstorePosition {
+                superblock: transfer.superblock.id + 1,
+                offset: 0,
+            };
+            let superblock = self
                 .ledger()
-                .cursor(self.position.current.superblock)
-                .ok_or(ReplicationError::PositionNotFound(self.position.current))?;
-            self.send(end)?;
-            let superblock = self.position.current.superblock + 1;
-            self.position.blockstore = blockstore(self, superblock)?;
-            self.position.current = BlockstorePosition { superblock, offset: 0 };
+                .superblock(next.superblock)
+                .ok_or(ReplicationError::PositionNotFound(next))?;
+            *transfer = Transfer::new(superblock, next.offset)?;
         }
-        self.send(target.offset)
-    }
-
-    /// Sends blockstore bytes from the current offset up to `end`, advancing the cursor.
-    fn send(&mut self, end: u64) -> Result<()> {
-        let start = self.position.current.offset;
-        send_range(
-            &mut self.position.blockstore,
-            &mut self.connection,
-            start,
-            end - start,
-        )?;
-        self.position.current.offset = end;
-        Ok(())
+        transfer.send(&mut self.connection, target.offset)
     }
 
     /// Reserves an allowed identity until the returned lease drops.
@@ -334,6 +326,27 @@ impl ReplicationServer {
     }
 }
 
+impl Transfer {
+    fn new(superblock: Arc<Superblock>, offset: u64) -> io::Result<Self> {
+        let blockstore = superblock.blockstore.try_clone()?;
+        Ok(Self { superblock, blockstore, offset })
+    }
+
+    fn position(&self) -> BlockstorePosition {
+        BlockstorePosition {
+            superblock: self.superblock.id,
+            offset: self.offset,
+        }
+    }
+
+    /// Advances the cursor only after the whole range has been sent.
+    fn send(&mut self, stream: &mut TcpStream, end: u64) -> Result<()> {
+        send_range(&mut self.blockstore, stream, self.offset, end - self.offset)?;
+        self.offset = end;
+        Ok(())
+    }
+}
+
 /// Copies `len` bytes from `file` at `offset` to the socket, looping until the
 /// full range is transferred (each `send_exact` may transfer only part of it).
 fn send_range(
@@ -344,16 +357,15 @@ fn send_range(
 ) -> Result<()> {
     while len != 0 {
         let sent = snedfile::send_exact(file, stream, len, offset)?;
+        if sent == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "replication transfer made no progress",
+            )
+            .into());
+        }
         offset += sent;
         len -= sent;
     }
     Ok(())
-}
-
-/// Clones the blockstore file handle of a retained superblock for independent seeking.
-fn blockstore(engine: &Engine, superblock: u64) -> Result<File> {
-    let position = BlockstorePosition { superblock, offset: 0 };
-    let candidate = engine.ledger().iter().find(|sb| sb.id == superblock);
-    let sb = candidate.ok_or(ReplicationError::PositionNotFound(position))?;
-    sb.blockstore.try_clone().map_err(Into::into)
 }

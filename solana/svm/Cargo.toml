@@ -26,7 +26,6 @@ dev-context-only-utils = ["dep:qualifier_attr", "solana-program-runtime/dev-cont
 # Compatibility stub forwarded to program-runtime; neither fork consumes frozen
 # ABI metadata.
 frozen-abi = ["solana-program-runtime/frozen-abi"]
-shuttle-test = ["solana-program-runtime/shuttle-test", "solana-svm-type-overrides/shuttle-test"]
 svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]

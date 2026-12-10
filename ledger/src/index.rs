@@ -212,6 +212,18 @@ impl<'a> IndexReader<'a> {
         self.0.get(block_key(slot))?.map(|value| Span::from_value(&value)).transpose()
     }
 
+    /// Locates the last indexed block at or before the published slot.
+    pub(crate) fn block_at_or_before(&self, slot: Slot) -> Result<Option<Span>> {
+        if let Some(span) = self.block(slot)? {
+            return Ok(Some(span));
+        }
+        let range = block_key(0)..block_key(slot);
+        let Some(entry) = self.0.range(range).next_back() else {
+            return Ok(None);
+        };
+        Span::from_value(&entry.value()?).map(Some)
+    }
+
     /// Returns execution spans that mention `pubkey`, newest first.
     pub(crate) fn accounts(&self, pubkey: &Pubkey, before: Option<Span>) -> AccountIter {
         let prefix = account_prefix(pubkey);

@@ -122,9 +122,9 @@ Coordinated shutdown drains scheduled execution and synchronizes storage. Keep
 Engine and the async runtime alive while services finish:
 
 ```rust
-let reason = shutdown.wait().await;
+let _trigger = shutdown.wait().await?;
 // Stop accepting new requests.
-let reason = reason.combine(shutdown.terminate().await);
+let reason = shutdown.terminate().await;
 ```
 
 On restart, Engine validates stored state and, when needed, restores a retained

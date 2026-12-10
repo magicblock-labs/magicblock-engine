@@ -43,6 +43,9 @@ pub enum LedgerError {
     /// The background superblock cleanup worker panicked.
     #[error("ledger truncation worker panicked")]
     TruncationPanic,
+    /// The appender lost its input without receiving the terminal event.
+    #[error("ledger appender channel closed without shutdown")]
+    AppenderClosed,
     /// The ledger index worker stopped accepting ordered work.
     #[error("ledger indexer channel closed")]
     IndexerClosed,

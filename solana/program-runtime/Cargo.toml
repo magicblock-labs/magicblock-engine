@@ -29,7 +29,6 @@ dummy-for-ci-check = ["metrics"]
 frozen-abi = []
 metrics = []
 sbpf-debugger = ["solana-sbpf/debugger"]
-shuttle-test = ["solana-sbpf/shuttle-test", "solana-svm-type-overrides/shuttle-test"]
 svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]

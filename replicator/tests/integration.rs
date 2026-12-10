@@ -26,14 +26,14 @@ use nucleus::{
     KB, Slot,
     config::Authority,
     ledger::{BlockstorePosition, Reset, Signed},
-    shutdown::{ShutdownManager, ShutdownReason},
+    shutdown::{Service, ShutdownManager, ShutdownReason, ShutdownTrigger},
 };
-use replicator::{ReplicationClient, ReplicationDispatcher};
+use replicator::{ReplicationClient, ReplicationDispatcher, ReplicationError};
 use solana_account::{AccountBuilder, AccountMode, ReadableAccount};
 use solana_keypair::{Keypair, Signer};
 use solana_pubkey::Pubkey;
 use solana_sysvar::rent::Rent;
-use tokio::{sync::broadcast, time};
+use tokio::{sync::watch, time};
 use v42_calculator_interface::builder::Expr as E;
 
 /// Bound for every asynchronous replication assertion.
@@ -107,8 +107,8 @@ fn replicate(addr: SocketAddr, follower: &mut TestEngine) {
 }
 
 /// Subscribes before starting replication so the first published position cannot be missed.
-fn stream(addr: SocketAddr, follower: &mut TestEngine) -> broadcast::Receiver<BlockstorePosition> {
-    let positions = follower.ledger().position.subscribe();
+fn stream(addr: SocketAddr, follower: &mut TestEngine) -> watch::Receiver<BlockstorePosition> {
+    let positions = follower.ledger().subscribe_positions();
     replicate(addr, follower);
     positions
 }
@@ -116,28 +116,17 @@ fn stream(addr: SocketAddr, follower: &mut TestEngine) -> broadcast::Receiver<Bl
 /// Stages a snapshot through replication and installs it on restart.
 async fn restart_from_snapshot(addr: SocketAddr, mut follower: TestEngine) -> TestEngine {
     replicate(addr, &mut follower);
-    let reason = time::timeout(TIMEOUT, follower.shutdown().wait()).await.unwrap();
+    assert!(matches!(
+        time::timeout(TIMEOUT, follower.shutdown().wait()).await.unwrap().unwrap(),
+        ShutdownTrigger::ServiceExited(Service::ReplicationClient)
+    ));
+    let reason = follower.shutdown().terminate().await;
     assert!(
         matches!(reason, ShutdownReason::RestartRequired),
         "{reason:?}"
     );
     let (dirs, authority) = follower.close().await;
     TestEngine::with(dirs, authority).await
-}
-
-/// Drives two producer blocks during follower shutdown: one lets the client stop
-/// at a boundary; the next wakes the decoder so it observes the closed handoff.
-async fn close_follower(follower: TestEngine, producer: &mut TestEngine) -> (Dirs, Authority) {
-    let mut close = Box::pin(follower.close());
-    assert!(
-        time::timeout(Duration::from_millis(100), close.as_mut()).await.is_err(),
-        "follower waits for a replicated block boundary"
-    );
-    producer.advance(2).await;
-    producer.sync().await;
-    time::timeout(TIMEOUT, close)
-        .await
-        .expect("follower drains through the producer boundary in time")
 }
 
 /// Applies a non-idempotent mutation so duplicate replication changes the result.
@@ -172,13 +161,17 @@ async fn checkpoint_mismatch_stops_replication() {
     leader.execute(&[E::lit(99).compose(state, &[])]).await.unwrap();
     leader.advance(1).await;
     leader.sync().await;
-    let reason = time::timeout(TIMEOUT, follower.shutdown().wait()).await.unwrap();
+    assert!(matches!(
+        time::timeout(TIMEOUT, follower.shutdown().wait()).await.unwrap().unwrap(),
+        ShutdownTrigger::ServiceExited(Service::ReplicationClient)
+    ));
+    let reason = follower.shutdown().terminate().await;
     let ShutdownReason::Error(error) = reason else {
         panic!("checkpoint mismatch must stop replication: {reason:?}");
     };
     assert!(matches!(
-        error.downcast_ref::<replicator::ReplicationError>(),
-        Some(replicator::ReplicationError::State(
+        error.downcast_ref::<ReplicationError>(),
+        Some(ReplicationError::State(
             keeper::error::KeeperError::CheckpointMismatch
         ))
     ));
@@ -207,7 +200,7 @@ async fn commit_increment(engine: &mut TestEngine, state: Pubkey) -> BlockstoreP
 
 /// Waits for the exact cursor, flushes the follower, and verifies state and position.
 async fn await_replication(
-    positions: &mut broadcast::Receiver<BlockstorePosition>,
+    positions: &mut watch::Receiver<BlockstorePosition>,
     follower: &TestEngine,
     expected: BlockstorePosition,
     state: Pubkey,
@@ -221,12 +214,13 @@ async fn await_replication(
 
 /// Waits until a follower publishes exactly the expected durable cursor.
 async fn await_position(
-    positions: &mut broadcast::Receiver<BlockstorePosition>,
+    positions: &mut watch::Receiver<BlockstorePosition>,
     expected: BlockstorePosition,
 ) {
     time::timeout(TIMEOUT, async {
         loop {
-            let observed = positions.recv().await.expect("position stream is open");
+            positions.changed().await.expect("position stream is open");
+            let observed = *positions.borrow_and_update();
             if observed < expected {
                 continue;
             }
@@ -382,14 +376,14 @@ async fn replays_large_transactions_during_catch_up_and_live_streaming() {
     .await;
     assert_eq!(follower.get_account(account), leader.get_account(account));
 
-    close_follower(follower, &mut leader).await;
+    follower.close().await;
     dispatcher.terminate().await;
     leader.close().await;
 }
 
-/// Proves a 128-plus-one catch-up batch preserves transaction order and its block fence.
+/// Proves a large catch-up block and its live successor preserve transaction order.
 #[tokio::test(flavor = "multi_thread")]
-async fn batches_transactions_without_crossing_block_boundaries() {
+async fn preserves_transaction_order_across_block_handoffs() {
     const CATCH_UP_TRANSACTIONS: i64 = 129;
 
     let state = Pubkey::new_unique();
@@ -406,7 +400,7 @@ async fn batches_transactions_without_crossing_block_boundaries() {
     assert_eq!(
         expected_transactions.len(),
         CATCH_UP_TRANSACTIONS as usize,
-        "the stream crosses the transaction-count batch limit exactly once"
+        "the full catch-up block is retained"
     );
 
     let addr = loopback_addr();
@@ -424,7 +418,7 @@ async fn batches_transactions_without_crossing_block_boundaries() {
     assert_eq!(
         block_transactions(&follower, catch_up_slot).await,
         expected_transactions,
-        "the 128-plus-one split retains byte-exact ledger order"
+        "the follower retains byte-exact ledger order"
     );
 
     // A following live transaction must remain behind the catch-up block fence.
@@ -443,14 +437,24 @@ async fn batches_transactions_without_crossing_block_boundaries() {
         leader.ledger().transactions()
     );
 
-    close_follower(follower, &mut leader).await;
+    follower.close().await;
     dispatcher.terminate().await;
     leader.close().await;
 }
 
 /// An internally paced leader advances a follower whose delegated state survives restart.
-#[tokio::test(flavor = "multi_thread")]
-async fn internally_paced_replication_persists_across_restart() {
+#[test]
+fn internally_paced_replication_persists_across_restart() {
+    // An established transfer must not occupy the host's only blocking slot at shutdown.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(internal_pacing_restart());
+}
+
+async fn internal_pacing_restart() {
     let state = Pubkey::new_unique();
     let volatile = Pubkey::new_unique();
     let seed = [(state, 0, AccountMode::Delegated), (volatile, 7, AccountMode::Mirrored)];
@@ -470,16 +474,25 @@ async fn internally_paced_replication_persists_across_restart() {
     {
         time::timeout(TIMEOUT, snapshots.recv()).await.unwrap().unwrap();
     }
-    leader.superblocks().sync(false).unwrap();
+    leader.superblocks().sync().unwrap();
     let addr = loopback_addr();
     let follower_identity = follower.signer().pubkey();
-    let mut dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
+    let source = leader.clone();
+    ReplicationDispatcher::spawn(
+        addr,
+        source.clone(),
+        Arc::from([follower_identity]),
+        leader.shutdown(),
+    )
+    .await
+    .unwrap();
     follower = restart_from_snapshot(addr, follower).await;
     let initial = follower.superblocks().position();
     let mut positions = stream(addr, &mut follower);
     let observed = time::timeout(TIMEOUT, async {
         loop {
-            let observed = positions.recv().await.expect("position stream is open");
+            positions.changed().await.expect("position stream is open");
+            let observed = *positions.borrow_and_update();
             if observed > initial {
                 return observed;
             }
@@ -489,16 +502,17 @@ async fn internally_paced_replication_persists_across_restart() {
     .expect("follower observes an internally paced block in time");
 
     let (dirs, follower_authority) = follower.close().await;
-    let follower = TestEngine::with(dirs, follower_authority).await;
+    let mut follower = TestEngine::with(dirs, follower_authority).await;
     assert!(follower.get_account(volatile).is_none());
     assert_eq!(load_v42_data(&follower, state), Some(0));
     assert!(follower.superblocks().position() >= observed);
 
-    dispatcher.terminate().await;
-    follower.close().await;
-    let engine = leader.clone();
-    let barrier = engine.barrier().await.unwrap();
-    let last_slot = engine.blocks().latest().slot;
+    // Wait for a new block after reconnect so the stream is established at shutdown.
+    let mut final_blocks = follower.blocks().subscribe().await;
+    replicate(addr, &mut follower);
+    time::timeout(TIMEOUT, final_blocks.recv()).await.unwrap().unwrap();
+    let barrier = source.barrier().await.unwrap();
+    let last_slot = source.blocks().latest().slot;
     {
         let shutdown = leader.shutdown().terminate();
         tokio::pin!(shutdown);
@@ -510,7 +524,20 @@ async fn internally_paced_replication_persists_across_restart() {
             0
         );
     }
-    assert_eq!(engine.blocks().latest().slot, last_slot + 1);
+    let final_block = source.blocks().latest();
+    let received = time::timeout(TIMEOUT, async {
+        loop {
+            let block = final_blocks.recv().await.unwrap();
+            if block.slot >= final_block.slot {
+                break block;
+            }
+        }
+    })
+    .await
+    .expect("the established stream receives the final leader block");
+    assert_eq!(received, final_block);
+    assert_eq!(final_block.slot, last_slot + 1);
+    follower.close().await;
 }
 
 /// Catches up across sealed superblocks, resumes from the durable cursor without
@@ -538,9 +565,10 @@ async fn streams_and_resumes_without_duplicate_application() {
     let mut denied_dispatcher = dispatcher(upstream, &leader, &[]).await;
     let mut rejected = ShutdownManager::default();
     ReplicationClient::spawn(upstream, follower.external().clone(), &mut rejected).unwrap();
-    time::timeout(TIMEOUT, rejected.wait())
-        .await
-        .expect("denied replication client terminates in time");
+    assert!(matches!(
+        time::timeout(TIMEOUT, rejected.wait()).await.unwrap().unwrap(),
+        ShutdownTrigger::ServiceExited(Service::ReplicationClient)
+    ));
     assert_eq!(follower.superblocks().position(), initial);
     rejected.terminate().await;
     denied_dispatcher.terminate().await;
@@ -665,7 +693,7 @@ async fn streams_and_resumes_without_duplicate_application() {
         "reset replenishes the follower sponsor"
     );
 
-    close_follower(follower, &mut leader).await;
+    follower.close().await;
     second_dispatcher.terminate().await;
     leader.close().await;
 }
@@ -734,59 +762,78 @@ async fn resumes_after_leader_restart() {
         blockstore_bytes(&leader, expected)
     );
 
-    close_follower(follower, &mut leader).await;
+    follower.close().await;
     second_dispatcher.terminate().await;
     leader.close().await;
 }
 
-/// Proves shutdown drains through the next block, leaving its trailing checkpoint
-/// for reconnect, and reopens from that exact durable cursor.
+/// A follower discards an incomplete network buffer but resumes a durable prefix exactly once.
 #[tokio::test(flavor = "multi_thread")]
-async fn graceful_shutdown_drains_to_next_block_and_reopens() {
-    let (mut leader, mut follower) = engines(&[], &[]).await;
+async fn restart_discards_buffered_block_and_resumes_durable_prefix() {
+    const TRANSACTIONS: i64 = 128;
+    let state = Pubkey::new_unique();
+    let seed = [(state, 0, AccountMode::Delegated)];
+    let (mut leader, mut follower) = engines(&seed, &seed).await;
     let addr = loopback_addr();
-    let follower_identity = follower.signer().pubkey();
-    let mut first_dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
+    let mut dispatcher = dispatcher(addr, &leader, &[follower.signer().pubkey()]).await;
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
-    let expected = leader.sync().await;
-    await_position(&mut positions, expected).await;
+    let closed = leader.sync().await;
+    await_position(&mut positions, closed).await;
+    let open_slot = follower.blocks().current_slot();
 
-    let mut shutdown = Box::pin(follower.shutdown().terminate());
-    assert!(
-        time::timeout(Duration::from_millis(100), shutdown.as_mut()).await.is_err(),
-        "shutdown waits while no replicated block boundary exists"
+    let add = |value| (E::acc(1) + E::lit(value)).compose(state, &[state]);
+    let (_, first_transaction) = sign_versioned_instructions(
+        leader.signer(),
+        WireVersion::Legacy,
+        &[add(1)],
+        leader.blockhash(),
     );
+    leader.execute(first_transaction.clone()).await.unwrap();
+    let prefix = leader.sync().await;
+    // Publish an incomplete block large enough to have escaped under the old batching.
+    for value in 2..=TRANSACTIONS {
+        leader.schedule(&[add(value)]).await;
+    }
+    assert!(leader.sync().await > prefix);
 
-    first_dispatcher.terminate().await;
-    let mut second_dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
-    let mut leader_positions = leader.ledger().position.subscribe();
-    leader.advance(1).await;
-    let expected = time::timeout(TIMEOUT, leader_positions.recv()).await.unwrap().unwrap();
-    let checkpoint = leader.sync().await;
-    // The first publication ends at the block; the checkpoint follows it.
-    assert!(expected < checkpoint);
-    // The next operational heartbeat lets Ingest observe the closed handoff
-    // without out-of-band socket interruption.
-    leader.advance(1).await;
-    leader.sync().await;
-    time::timeout(TIMEOUT, shutdown.as_mut())
+    let (dirs, authority) = time::timeout(TIMEOUT, follower.close())
         .await
-        .expect("shutdown completes after the next leader block");
-    drop(shutdown);
-    assert_eq!(follower.superblocks().position(), expected);
+        .expect("shutdown does not wait for the leader to close the block");
+    let follower = TestEngine::with(dirs, authority).await;
+    assert_eq!(follower.superblocks().position(), closed);
+    assert_eq!(follower.blocks().current_slot(), open_slot);
+    assert_eq!(load_v42_data(&follower, state), Some(0));
 
+    // Bypass replication's block buffer to model an already-applied durable prefix.
+    follower.execute(first_transaction).await.unwrap();
+    assert_eq!(follower.sync().await, prefix);
     let (dirs, authority) = follower.close().await;
     let mut follower = TestEngine::with(dirs, authority).await;
-    assert_eq!(follower.superblocks().position(), expected);
+    assert_eq!(follower.superblocks().position(), prefix);
+    assert_eq!(follower.blocks().current_slot(), open_slot);
+    assert_eq!(load_v42_data(&follower, state), Some(1));
 
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
     let expected = leader.sync().await;
-    await_position(&mut positions, expected).await;
+    let total = (1..=TRANSACTIONS).sum();
+    await_replication(&mut positions, &follower, expected, state, total).await;
+    assert_eq!(
+        follower.blocks().latest().hash,
+        leader.blocks().latest().hash
+    );
+    assert_eq!(
+        follower.ledger().transactions(),
+        leader.ledger().transactions()
+    );
+    assert_eq!(
+        blockstore_bytes(&follower, expected),
+        blockstore_bytes(&leader, expected)
+    );
 
-    close_follower(follower, &mut leader).await;
-    second_dispatcher.terminate().await;
+    follower.close().await;
+    dispatcher.terminate().await;
     leader.close().await;
 }
 
@@ -828,7 +875,7 @@ async fn restores_the_newest_snapshot_then_streams_its_tail() {
     let mut positions = stream(addr, &mut follower);
     await_replication(&mut positions, &follower, expected, state, 30).await;
 
-    close_follower(follower, &mut leader).await;
+    follower.close().await;
     dispatcher.terminate().await;
     leader.close().await;
 }
@@ -918,8 +965,8 @@ async fn cascades_replication_through_a_follower() {
     assert_eq!(middle.superblocks().sealed(), leader.superblocks().sealed());
     assert_eq!(tail.superblocks().sealed(), leader.superblocks().sealed());
 
-    close_follower(tail, &mut leader).await;
-    close_follower(middle, &mut leader).await;
+    tail.close().await;
+    middle.close().await;
     middle_dispatcher.terminate().await;
     leader_dispatcher.terminate().await;
     leader.close().await;

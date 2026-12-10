@@ -24,10 +24,6 @@ const CLIENT_CONNECTION_ATTEMPTS: MetricSpec = MetricSpec {
     name: "replicator_client_connection_attempts",
     help: "Replication client connection attempts.",
 };
-const SERVER_CURSOR_UPDATES_SKIPPED: MetricSpec = MetricSpec {
-    name: "replicator_server_cursor_updates_skipped",
-    help: "Replication server cursor updates skipped after receiver lag.",
-};
 
 /// Replication operation used as a fixed low-cardinality label.
 #[derive(Clone, Copy)]
@@ -78,13 +74,6 @@ pub(crate) fn server_connection() -> ServerConnection {
     ServerConnection
 }
 
-/// Records durable cursor updates skipped by a lagged receiver.
-pub(crate) fn server_cursor_updates_skipped(skipped: u64) {
-    metric::with_metrics(&METRICS, |m| {
-        m.server_cursor_updates_skipped.inc_by(skipped)
-    });
-}
-
 /// Clears the live-client gauge on every stream exit path.
 pub(crate) struct ClientConnection;
 
@@ -109,7 +98,6 @@ struct Metrics {
     client_stream_connected: IntGauge,
     server_connections: IntGauge,
     client_connection_attempts: IntCounter,
-    server_cursor_updates_skipped: IntCounter,
 }
 
 impl Default for Metrics {
@@ -119,7 +107,6 @@ impl Default for Metrics {
             client_stream_connected: metric::gauge(CLIENT_STREAM_CONNECTED, 0),
             server_connections: metric::gauge(SERVER_CONNECTIONS, 0),
             client_connection_attempts: metric::counter(CLIENT_CONNECTION_ATTEMPTS, 0),
-            server_cursor_updates_skipped: metric::counter(SERVER_CURSOR_UPDATES_SKIPPED, 0),
         }
     }
 }

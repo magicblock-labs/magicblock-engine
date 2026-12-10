@@ -24,13 +24,13 @@ use agave_transaction_view::transaction_view::TransactionView;
 use nucleus::{
     MB, Slot,
     ledger::{Block, Signed, SuperblockSeal},
-    shutdown::{Service, ShutdownManager},
+    shutdown::ShutdownManager,
     testkit::{TempDir, init_tracing, tempdir, transaction},
 };
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction_error::{TransactionError, TransactionResult};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     Ledger,
@@ -73,12 +73,12 @@ fn indexer(ledger: &Arc<Ledger>) -> IndexerHandle {
 /// The appender resumes from on-disk cursors, so successive calls model both
 /// continued appends and a restart of the write side.
 fn append(ledger: &Arc<Ledger>, events: Vec<Event>) {
-    let (tx, rx) = flume::bounded(events.len().max(1));
-    let (position, _) = broadcast::channel(64);
+    let (tx, rx) = flume::bounded(events.len() + 1);
+    let (position, _) = watch::channel(ledger.published_position());
     for event in events {
         tx.send(event).unwrap();
     }
-    drop(tx);
+    tx.send(Event::Shutdown).unwrap();
     LedgerAppender::run(ledger.clone(), rx, position, indexer(ledger)).unwrap();
 }
 
@@ -114,11 +114,11 @@ async fn test_process_crash_recovers_buffered_block() {
         // Leave both channels open. The unpolled index queue fills with the
         // transaction, so the appender cannot proceed past the block publication.
         let (index_tx, _index_rx) = flume::bounded(1);
-        let (position, mut published) = broadcast::channel(1);
+        let (position, mut published) = watch::channel(ledger.published_position());
         thread::spawn(move || {
             LedgerAppender::run(ledger, append_rx, position, IndexerHandle::new(index_tx)).unwrap();
         });
-        tokio::time::timeout(Duration::from_secs(5), published.recv())
+        tokio::time::timeout(Duration::from_secs(5), published.changed())
             .await
             .expect("buffered block cursor was not published")
             .expect("appender stopped before publishing the buffered block");
@@ -222,10 +222,7 @@ async fn read<P, R>(
     let (tx, reader_rx) = flume::bounded(1);
     tx.send(wrap(payload)).unwrap();
     drop(tx);
-    let mut shutdown = ShutdownManager::default();
-    LedgerReader::new(ledger.clone(), reader_rx)
-        .unwrap()
-        .run(shutdown.handle(Service::LedgerReader));
+    LedgerReader::new(ledger.clone(), reader_rx).unwrap().run();
     handle.recv().await.unwrap()
 }
 
@@ -264,10 +261,7 @@ async fn replay(ledger: &Arc<Ledger>, superblock: u64) -> Vec<StoredBlockstoreEn
     drop(reader_tx);
     let ledger = ledger.clone();
     let worker = thread::spawn(move || {
-        let mut shutdown = ShutdownManager::default();
-        LedgerReader::new(ledger, reader_rx)
-            .unwrap()
-            .run(shutdown.handle(Service::LedgerReader));
+        LedgerReader::new(ledger, reader_rx).unwrap().run();
     });
     let mut entries = Vec::new();
     while let Some(entry) = rx.recv().await {
@@ -287,10 +281,7 @@ async fn block_range(ledger: &Arc<Ledger>, range: std::ops::Range<Slot>) -> Vec<
     drop(reader_tx);
     let ledger = ledger.clone();
     let worker = thread::spawn(move || {
-        let mut shutdown = ShutdownManager::default();
-        LedgerReader::new(ledger, reader_rx)
-            .unwrap()
-            .run(shutdown.handle(Service::LedgerReader));
+        LedgerReader::new(ledger, reader_rx).unwrap().run();
     });
     let mut blocks = Vec::new();
     while let Some(block) = rx.recv().await {
@@ -389,27 +380,30 @@ async fn test_transaction_roundtrip() {
     assert!(status.is_none(), "unknown signature has no status");
 }
 
-/// Proves a final sync commits queued index work without a block boundary before
-/// acknowledging, leaving the transaction readable when the appender stops.
+/// The ledger sends its own terminal event with no Keeper finalizer, even if a
+/// caller still owns the append sender. The final cursor stays available after
+/// the stream closes, and the join includes the index fence.
 #[tokio::test]
 async fn test_final_sync_commits_queued_index_work() {
-    let (_dir, ledger) = ledger(u64::MAX);
+    let dir = tempdir();
+    let mut shutdown = ShutdownManager::default();
+    let ledger = Ledger::init(dir.path(), u64::MAX, &mut shutdown).unwrap();
+    let mut positions = ledger.subscribe_positions();
+    let initial = *positions.borrow();
     let (sig, payload) = transaction(&[Pubkey::new_unique()]);
-    let (tx, rx) = flume::bounded(8);
-    let (position, _) = broadcast::channel(8);
-    let appender_ledger = ledger.clone();
-    let indexer = indexer(&ledger);
-    let appender =
-        thread::spawn(move || LedgerAppender::run(appender_ledger, rx, position, indexer).unwrap());
-
     for event in recorded(sig, payload, 7) {
-        tx.send(event).unwrap();
+        ledger.appender.send(event).unwrap();
     }
-    let (response, acknowledged) = oneshot::channel();
-    tx.send(Event::Sync { response, is_final: true }).unwrap();
-    acknowledged.await.unwrap();
-    appender.join().unwrap();
 
+    let reason = tokio::time::timeout(Duration::from_secs(5), shutdown.terminate())
+        .await
+        .expect("the retained ledger handle must not prevent shutdown");
+    assert_eq!(reason.exit_code(), 0, "{reason:?}");
+    assert!(ledger.appender.is_disconnected());
+    assert!(ledger.reader.is_disconnected());
+    positions.changed().await.unwrap();
+    assert!(*positions.borrow_and_update() > initial);
+    assert!(positions.changed().await.is_err());
     assert!(read_transaction(&ledger, sig).await.is_some());
 }
 

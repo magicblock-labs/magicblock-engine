@@ -13,7 +13,7 @@ use solana_pubkey::Pubkey;
 
 use crate::{
     ReplicationError, Result,
-    client::{Ingest, IngestExit, ReplicationMessage},
+    client::{BlockEntry, Ingest, IngestExit, Metadata, ReplicationMessage},
 };
 
 /// Sends one encoded record through real ingestion and waits for its outcome.
@@ -95,12 +95,17 @@ async fn authenticates_boundary_records() {
             let (message, result) = ingest(&engine, &bytes, &case);
             if scenario == "valid" {
                 let accepted = match message {
-                    Some(ReplicationMessage::Block(block)) => StoredBlockstoreEntry::Block(block),
-                    Some(ReplicationMessage::Superblock(seal)) => {
+                    Some(ReplicationMessage::Block { entries, boundary }) => {
+                        assert!(entries.is_empty());
+                        StoredBlockstoreEntry::Block(boundary)
+                    }
+                    Some(ReplicationMessage::Metadata(Metadata::Superblock(seal))) => {
                         StoredBlockstoreEntry::Superblock(seal)
                     }
-                    Some(ReplicationMessage::Reset(reset)) => StoredBlockstoreEntry::Reset(reset),
-                    Some(ReplicationMessage::Checkpoint(checkpoint)) => {
+                    Some(ReplicationMessage::Metadata(Metadata::Reset(reset))) => {
+                        StoredBlockstoreEntry::Reset(reset)
+                    }
+                    Some(ReplicationMessage::Metadata(Metadata::Checkpoint(checkpoint))) => {
                         StoredBlockstoreEntry::Checkpoint(checkpoint)
                     }
                     _ => panic!("{case}: expected a boundary record"),
@@ -119,5 +124,40 @@ async fn authenticates_boundary_records() {
             }
         }
     }
+    let (_, transaction) = keeper::testkit::signed_view(
+        &engine,
+        None,
+        v42_calculator_interface::builder::Expr::lit(1).compose(Pubkey::new_unique(), &[]),
+    );
+    let mut bytes = wincode::serialize(&StoredBlockstoreEntry::Transaction(
+        transaction.inner_data().as_ref().clone(),
+    ))
+    .unwrap();
+    let checkpoint = Signed::new(Checkpoint(7), engine.signer());
+    bytes.extend(wincode::serialize(&StoredBlockstoreEntry::Checkpoint(checkpoint)).unwrap());
+    let boundary = Signed::new(Block::new(1, 100), engine.signer());
+    let end = wincode::serialize(&StoredBlockstoreEntry::Block(boundary)).unwrap();
+    let partial_len = bytes.len();
+    bytes.extend_from_slice(&end[..end.len() - 1]);
+
+    let (message, result) = ingest(&engine, &bytes, "truncated block");
+    assert!(
+        message.is_none(),
+        "neither transactions nor their metadata may escape"
+    );
+    assert!(matches!(result, Ok(IngestExit::Disconnected(_))));
+
+    bytes.truncate(partial_len);
+    bytes.extend(end);
+    let (message, _) = ingest(&engine, &bytes, "complete block");
+    let Some(ReplicationMessage::Block { entries, boundary: received }) = message else {
+        panic!("the complete block must be handed off together");
+    };
+    assert_eq!(received.payload, boundary.payload);
+    assert!(matches!(entries.as_slice(), [
+        BlockEntry::Transactions(transactions),
+        BlockEntry::Metadata(Metadata::Checkpoint(_)),
+    ] if transactions.len() == 1));
+
     engine.close().await;
 }

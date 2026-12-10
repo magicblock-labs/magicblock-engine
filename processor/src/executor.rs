@@ -1,11 +1,8 @@
 //! Transaction execution coordination.
 
-use std::{
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, SyncSender},
-    },
-    thread::{self, JoinHandle},
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, SyncSender},
 };
 
 use accountsdb::AccountLoader;
@@ -13,13 +10,12 @@ use keeper::{ExecutionRecord, FullTransaction, Keeper};
 use nucleus::{
     ledger::Block,
     runtime::ExecutionRequest,
-    shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
+    shutdown::{Service, ShutdownManager},
     tls::AUTHORITY,
 };
 use solana_program_runtime::loaded_programs::ProgramCache;
 use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
 use tokio::sync::mpsc::Sender;
-use tracing::{error, info};
 
 use crate::{
     Result,
@@ -62,8 +58,6 @@ pub(crate) struct TransactionExecutor {
     svm: SvmContext,
     /// Durable engine state used for account loads and commits.
     state: Arc<Keeper>,
-    /// Handle used to report cooperative shutdown for this worker.
-    shutdown: ShutdownHandle,
     /// Replay commits account state and caches results without appending ledger
     /// records or publishing live notifications.
     replay: bool,
@@ -75,8 +69,6 @@ pub(crate) struct ExecutorHandle {
     id: ExecutorId,
     /// Channel for dispatching transactions and block boundaries to the worker.
     tx: SyncSender<ExecutorMessage>,
-    /// Join handle for the worker thread, taken during shutdown.
-    task: Option<JoinHandle<()>>,
 }
 
 impl ExecutorHandle {
@@ -85,20 +77,26 @@ impl ExecutorHandle {
         self.tx.send(message).map_err(|_| Service::TransactionExecutor(self.id).into())
     }
 
-    /// Closes the dispatch channel and joins the executor thread, if spawned.
-    pub(crate) fn join(mut self) {
-        let task = self.task.take();
-        drop(self);
-        if let Some(task) = task {
-            let _ = task.join();
-        }
-    }
-
     /// Builds an unspawned executor handle whose messages can be inspected.
     #[cfg(test)]
     pub(crate) fn mock(id: ExecutorId) -> (Self, Receiver<ExecutorMessage>) {
         let (tx, rx) = mpsc::sync_channel(1);
-        (Self { id, tx, task: None }, rx)
+        (Self { id, tx }, rx)
+    }
+}
+
+/// Wakes the sequencer if a worker exits before reporting a completion.
+struct ExecutorFailure {
+    id: ExecutorId,
+    events: Sender<ExecutorEvent>,
+    armed: bool,
+}
+
+impl Drop for ExecutorFailure {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.events.blocking_send(ExecutorEvent::Failed { id: self.id });
+        }
     }
 }
 
@@ -114,7 +112,6 @@ impl TransactionExecutor {
         replay: bool,
     ) -> Result<ExecutorHandle> {
         let svm = SvmContext::new(&state, cache);
-        let shutdown = shutdown.handle(Service::TransactionExecutor(id));
         let (tx, rx) = mpsc::sync_channel(2);
         let executor = Self {
             id,
@@ -122,51 +119,41 @@ impl TransactionExecutor {
             svm,
             events,
             state,
-            shutdown,
             replay,
         };
-        let task = thread::Builder::new()
-            .name(format!("transaction-executor-{id}"))
-            .spawn(move || executor.run())?;
-        Ok(ExecutorHandle { id, task: Some(task), tx })
+        shutdown.spawn_native(Service::TransactionExecutor(id), move |_| {
+            let mut failure = ExecutorFailure {
+                id,
+                events: executor.events.clone(),
+                armed: true,
+            };
+            // `run` owns the dispatch receiver, so it closes before the guard reports failure.
+            let result = executor.run();
+            failure.armed = result.is_err();
+            result.into()
+        })?;
+        Ok(ExecutorHandle { id, tx })
     }
 
-    /// Worker loop: executes transactions and applies block transitions until
-    /// the channel closes or execution fails, then reports the termination reason.
-    fn run(mut self) {
+    fn run(mut self) -> Result<()> {
         // MagicRoot authorizes callers against this thread-local; publish the
         // engine authority before executing any transaction on this thread.
         AUTHORITY.set(self.state.authority());
-        let error = loop {
-            let Ok(msg) = self.rx.recv() else {
-                break None;
-            };
+        while let Ok(msg) = self.rx.recv() {
             match msg {
                 ExecutorMessage::Transaction(txn) => {
-                    if let Err(error) = self.process(txn.request) {
-                        drop(self.rx);
-                        let event = ExecutorEvent::Failed { id: self.id };
-                        let _ = self.events.blocking_send(event);
-                        break Some(error);
-                    }
+                    self.process(txn.request)?;
                     let event = ExecutorEvent::Completed { id: self.id, ticket: txn.ticket };
                     if self.events.blocking_send(event).is_err() {
-                        info!(id = self.id, "event channel closed, executor exiting");
-                        break None;
+                        break;
                     }
                 }
                 ExecutorMessage::Block(block) => {
                     self.svm.transition(block.hash, self.state.clock(block))
                 }
-            };
-        };
-        let reason = if let Some(error) = error {
-            error!(?error, self.id, "executor failed, terminating");
-            ShutdownReason::Error(Box::new(error))
-        } else {
-            ShutdownReason::Signalled
-        };
-        self.shutdown.terminate(reason);
+            }
+        }
+        Ok(())
     }
 
     /// Executes and commits one transaction, caching its result. Replay omits

@@ -66,13 +66,6 @@ impl Executors {
         Ok(())
     }
 
-    /// Closes worker channels and joins every executor thread.
-    pub(super) fn join(&mut self) {
-        for executor in self.handles.drain(..) {
-            executor.join();
-        }
-    }
-
     /// Refreshes the busy gauge from the pool's sole availability state.
     fn update_metrics(&self) {
         metrics::busy_executors(self.handles.len() - self.available.count_ones() as usize);

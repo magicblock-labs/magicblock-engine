@@ -92,15 +92,15 @@ take precedence when both are due. Followers consume upstream boundaries.
 
 ## Shutdown
 
-The host calls `ShutdownManager::terminate` while Engine and the async runtime
-remain alive. The manager stops ingress and replication before signalling the
-sequencer. The sequencer stops ticking, closes its execution queue, and drains
-work already queued. Waiting sends fail once the queue closes.
+The host waits for an OS signal or early service exit with `ShutdownManager::wait`,
+then calls `terminate` while Engine and the async runtime remain alive. The manager
+signals each tier only after joining the preceding tier. Shutdown has no tier deadline.
 
-Locally paced engines publish a final block; followers save volatile state for
-restart without producing a block. Follower draining follows the
-[replication boundary](../replicator/README.md#follower-recovery). The manager
-reports the shutdown outcome after services report completion or time out.
+Replication intake stops before the sequencer closes and drains its queue. Leaders
+publish one final block. When execution workers have exited, Keeper syncs storage
+and saves follower volatile state. The appender fences the index before closing
+its cursor stream. The replication dispatcher is joined last, after its streams
+finish. The outcome comes from the services' join results.
 
 The orchestration path is in [startup and replay](src/lib.rs), with ingress in
 [transaction verification](src/transaction.rs), imports in [accessors](src/accessor.rs),

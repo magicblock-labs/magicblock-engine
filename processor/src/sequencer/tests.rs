@@ -37,7 +37,6 @@ fn sequencer(tk: &mut TestKeeper) -> Sequencer {
             mode: super::Mode::External,
         },
         executors: Executors::new(Vec::new(), event_rx),
-        shutdown: tk.shutdown.handle(Service::Sequencer),
         sealed: None,
     }
 }

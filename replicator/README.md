@@ -48,10 +48,17 @@ exceed locally retained transaction history.
 Upstream resets discard mirrored volatile state while preserving internal system
 accounts and authoritative state.
 
-Normal shutdown drains through the next validated block and synchronizes that
-position. A checkpoint after that block remains pending until reconnect. This
-requires the source's block heartbeat, reconnecting first if necessary; failure
-and snapshot-restart paths don't promise the same graceful boundary.
+The follower buffers incoming transactions until their authenticated block
+boundary arrives. On shutdown or transport loss it drops the incomplete buffer,
+finishes any block already accepted, and resumes from the resulting durable
+cursor. If startup recovers a durable prefix of a block, the sequencer restores
+its hash state and the client receives only the remainder. Application errors
+stop replication and preserve both local stores.
+
+The appender publishes the final durable cursor and closes the cursor stream.
+Established connections drain through that cursor using the normal TCP I/O
+timeouts. The dispatcher stops accepting and joins its workers, reporting
+transfer failures observed during the drain.
 
 The [client](src/client.rs) owns ordered ingestion and recovery; the
 [server](src/server.rs) selects streams or snapshots. [Protocol framing](src/protocol.rs)

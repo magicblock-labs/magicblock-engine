@@ -11,7 +11,7 @@ use flume::Receiver;
 use nucleus::{Slot, ledger::BlockstorePosition};
 use oneshot::Sender as Response;
 use solana_signature::Signature;
-use tokio::sync::broadcast::Sender;
+use tokio::sync::watch::Sender;
 use tracing::{info, warn};
 use wincode::Error;
 use zstd::{bulk::Compressor, zstd_safe::compress_bound};
@@ -59,25 +59,21 @@ pub(crate) struct LedgerAppender {
     rx: Receiver<Event>,
     /// Transactions written since the last published boundary.
     transactions: u64,
-    /// Broadcasts the blockstore write position after each committed block.
+    /// Publishes the latest blockstore position and closes when the appender exits.
     position: Sender<BlockstorePosition>,
 }
 
 impl LedgerAppender {
-    /// Opens the active superblock and processes events until the stream closes.
+    /// Processes events until the terminal event, then flushes and fences the index.
     pub(crate) fn run(
         ledger: Arc<Ledger>,
         rx: Receiver<Event>,
         position: Sender<BlockstorePosition>,
         indexer: IndexerHandle,
     ) -> Result<()> {
-        let head = ledger.meta.head();
         metrics::pending_transactions(0);
         let superblock = ledger
-            .superblocks
-            .read()
-            .get(&head)
-            .cloned()
+            .superblock(ledger.meta.head())
             .ok_or(LedgerError::Corruption("active superblock missing"))?;
         let writer = SuperblockWriter::new(superblock)?;
 
@@ -95,7 +91,9 @@ impl LedgerAppender {
         };
 
         let result = loop {
-            let Ok(event) = appender.rx.recv() else { break appender.sync() };
+            let Ok(event) = appender.rx.recv() else {
+                break Err(LedgerError::AppenderClosed);
+            };
             let result = match event {
                 Event::Transaction(transaction) => appender.write_transaction(transaction),
                 Event::Execution { execution, accounts } => {
@@ -105,13 +103,8 @@ impl LedgerAppender {
                 Event::Superblock { seal, response } => acknowledge(appender.seal(seal), response),
                 Event::Reset(reset) => appender.write_reset(reset),
                 Event::Checkpoint(checkpoint) => appender.write_checkpoint(checkpoint),
-                Event::Sync { response, is_final } => {
-                    let result = acknowledge(appender.sync(), response);
-                    if is_final {
-                        break result;
-                    }
-                    result
-                }
+                Event::Sync { response } => acknowledge(appender.sync(), response),
+                Event::Shutdown => break appender.sync(),
             };
             if let Err(error) = result {
                 break Err(error);
@@ -145,7 +138,7 @@ impl LedgerAppender {
         self.writer = writer;
         self.indexer.fence(Some(keyspace))?;
         let position = BlockstorePosition { superblock: head, offset: 0 };
-        let _ = self.position.send(position);
+        self.position.send_replace(position);
         info!(head, "opened active superblock");
         Ok(())
     }
@@ -241,7 +234,7 @@ impl LedgerAppender {
     }
 
     /// Makes files and preceding block indexes durable, publishes accumulated
-    /// metadata, and broadcasts the new blockstore position.
+    /// metadata, and records the new blockstore position.
     fn sync(&mut self) -> Result<()> {
         self.publish(None, Durability::SyncData)?;
         self.indexer.fence(None)
@@ -262,7 +255,7 @@ impl LedgerAppender {
             superblock: self.ledger.meta.head(),
             offset: cursors.blockstore,
         };
-        let _ = self.position.send(position);
+        self.position.send_replace(position);
         Ok(())
     }
 }

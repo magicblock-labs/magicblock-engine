@@ -1,14 +1,13 @@
 #![doc = include_str!("../README.md")]
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use derive_more::Deref;
 use keeper::{Keeper, builder::KeeperBuilder, error::KeeperError};
-use ledger::schema::{DecodedBlockstoreEntry, blockstore::TransactionDecoder};
 use magic_root_program::entrypoint::MagicRootEntrypoint;
 use nucleus::{
     runtime::{self, BarrierHandle, BlockInput, SequencerHandle},
-    shutdown::{Service, ShutdownManager, ShutdownReason},
+    shutdown::ShutdownManager,
 };
 use processor::{
     SequencerMessage,
@@ -24,10 +23,11 @@ use solana_pubkey::Pubkey;
 use solana_sdk_ids::{compute_budget, system_program, zk_elgamal_proof_program};
 use solana_system_program::system_processor::Entrypoint as SystemProgram;
 use solana_zk_elgamal_proof_program::Entrypoint as ZkElGamalProof;
-use tracing::{error, info};
+use tracing::info;
 
 mod accessor;
 mod error;
+mod replay;
 mod transaction;
 
 #[cfg(feature = "testkit")]
@@ -37,6 +37,25 @@ pub use accessor::{AccountAccessor, TransactionAccessor};
 pub use error::{EngineError, ReplayError, Result};
 pub use magic_root_interface::PostFinalize;
 pub use transaction::{IntoTransactionView, TransactionVerifier, VerifiedTransaction};
+
+const BUILTINS: &[(Pubkey, BuiltinFunctionWithContext)] = &[
+    (
+        magic_root_interface::ID,
+        (MagicRootEntrypoint::vm, MagicRootEntrypoint::codegen),
+    ),
+    (
+        system_program::ID,
+        (SystemProgram::vm, SystemProgram::codegen),
+    ),
+    (
+        compute_budget::ID,
+        (ComputeBudget::vm, ComputeBudget::codegen),
+    ),
+    (
+        zk_elgamal_proof_program::ID,
+        (ZkElGamalProof::vm, ZkElGamalProof::codegen),
+    ),
+];
 
 /// Top-level engine handle: owns the durable state and the sequencer submission
 /// channels.
@@ -71,38 +90,23 @@ impl Engine {
         let cache = Arc::new(ProgramCache::default());
         let cpus = (num_cpus::get().saturating_sub(2)).max(2);
 
-        let builtins: [(_, BuiltinFunctionWithContext); _] = [
-            (
-                magic_root_interface::ID,
-                (MagicRootEntrypoint::vm, MagicRootEntrypoint::codegen),
-            ),
-            (
-                system_program::ID,
-                (SystemProgram::vm, SystemProgram::codegen),
-            ),
-            (
-                compute_budget::ID,
-                (ComputeBudget::vm, ComputeBudget::codegen),
-            ),
-            (
-                zk_elgamal_proof_program::ID,
-                (ZkElGamalProof::vm, ZkElGamalProof::codegen),
-            ),
-        ];
-        builder.builtins.extend(builtins);
-
-        for (&id, builtin) in &builder.builtins {
-            let entry = ProgramCacheEntry::new_builtin(*builtin);
+        builder.builtins.extend(BUILTINS.iter().copied());
+        for (&id, &builtin) in &builder.builtins {
+            let entry = ProgramCacheEntry::new_builtin(builtin);
             cache.assign_program(id, entry.into());
         }
+
         let rent = builder.rent.clone();
         let state = Arc::new(builder.build(shutdown).await?);
-        Self::try_replay(&state, &cache, cpus).await?;
+        Self::recover(&state, &cache, cpus).await?;
         if mode == Mode::Internal {
+            // Historical transactions must see their recorded settings, not today's config.
             state.reset(rent)?;
         }
+
         let (service, sequencer) = Sequencer::new(cpus / 2, state.clone(), cache, shutdown, mode)?;
-        service.spawn()?;
+        service.spawn(shutdown)?;
+        state.spawn_shutdown(shutdown, mode == Mode::External);
         let engine = Self { state, sequencer };
         info!(authority = %engine.authority(), cpus, "engine started");
         Ok(engine)
@@ -182,103 +186,6 @@ impl Engine {
         self.sequencer.send(SequencerMessage::Barrier(guard)).await?;
         controller.acknowledged.await?;
         Ok(controller.released)
-    }
-
-    /// Applies one retained ledger entry through the engine's ordered paths.
-    ///
-    /// Seals, checkpoints, and resets quiesce execution before touching shared state;
-    /// a reconstructed state whose checksum differs returns
-    /// [`ReplayError::StateMismatch`].
-    /// Entries come from trusted local storage and are never appended again.
-    async fn apply_replay_entry(&self, entry: DecodedBlockstoreEntry) -> Result<()> {
-        match entry {
-            DecodedBlockstoreEntry::Transaction(txn) => {
-                TransactionAccessor::replay(self, txn)?.schedule().await?;
-            }
-            DecodedBlockstoreEntry::Block(block) => {
-                let block = BlockInput::Replay(block);
-                let msg = SequencerMessage::Block { block, tx: None };
-                self.sequencer.send(msg).await?;
-            }
-            DecodedBlockstoreEntry::Superblock(expected) => {
-                let _guard = self.barrier().await?;
-                let previous = self.superblocks().sealed().id;
-                self.accounts().set_superblock(expected.id);
-                self.sync(false)?;
-                let observed = self.superblocks().sealed();
-                if observed != *expected {
-                    error!(?observed, ?expected, "state mismatch; aborting replay");
-                    self.accounts().set_superblock(previous);
-                    self.sync(false)?;
-                    Err(ReplayError::StateMismatch)?;
-                }
-            }
-            DecodedBlockstoreEntry::Reset(reset) => {
-                let _guard = self.barrier().await?;
-                self.apply_reset(&reset.payload)?;
-            }
-            DecodedBlockstoreEntry::Checkpoint(expected) => {
-                let _guard = self.barrier().await?;
-                // SAFETY: the barrier excludes account writes and metadata updates.
-                let observed =
-                    unsafe { self.accounts().compute_checksum() }.map_err(KeeperError::from)?;
-                if observed != expected.payload.0 {
-                    error!(observed, ?expected, "checkpoint mismatch; aborting replay");
-                    return Err(ReplayError::StateMismatch.into());
-                }
-            }
-        };
-        Ok(())
-    }
-
-    /// Rebuilds state through a temporary replay sequencer when accountsdb trails
-    /// the retained ledger, then stops every temporary service before returning.
-    async fn try_replay(state: &Arc<Keeper>, cache: &Arc<ProgramCache>, cpus: usize) -> Result<()> {
-        let timer = Instant::now();
-        let Some(mut replayer) = state.replay().await? else {
-            return Ok(());
-        };
-        let mut shutdown = ShutdownManager::default();
-        let mut sh = shutdown.handle(Service::LedgerReplayer);
-        let (service, sequencer) = Sequencer::new(
-            cpus,
-            state.clone(),
-            cache.clone(),
-            &mut shutdown,
-            Mode::Replay,
-        )?;
-        service.spawn()?;
-        let engine = Self { state: state.clone(), sequencer };
-        // Expand at consumption so queued entries retain their stored size.
-        let mut decoder = TransactionDecoder::default();
-        while let Some(entry) = replayer.rx.recv().await {
-            let entry = decoder.decode_entry(entry).map_err(ReplayError::from)?;
-            engine.apply_replay_entry(entry).await?;
-        }
-        replayer
-            .response
-            .recv_timeout()
-            .await
-            .map_err(ReplayError::from)?
-            .map_err(ReplayError::from)?;
-
-        drop(engine.barrier().await?);
-        engine.sync(false)?;
-        let accountsdb = state.accounts().transactions();
-        let ledger = state.ledger().transactions();
-        if accountsdb != ledger {
-            error!(
-                accountsdb,
-                ledger, "transaction count mismatch; aborting replay"
-            );
-            Err(ReplayError::StateMismatch)?;
-        }
-
-        let slot = state.blocks().latest().slot;
-        info!(slot, duration = ?timer.elapsed(), "ledger replay complete");
-        sh.terminate(ShutdownReason::Signalled);
-        shutdown.terminate().await;
-        Ok(())
     }
 }
 

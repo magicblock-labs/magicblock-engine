@@ -125,7 +125,7 @@ impl TestEngine {
     /// Drains engine work, flushes queued ledger appends, and returns the durable cursor.
     pub async fn sync(&self) -> BlockstorePosition {
         drop(self.barrier().await.unwrap());
-        self.superblocks().sync(false).unwrap();
+        self.superblocks().sync().unwrap();
         self.superblocks().position()
     }
 
