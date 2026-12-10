@@ -513,7 +513,7 @@ impl ReadBuffers {
     }
 }
 
-fn signature(transaction: &[u8]) -> Result<Signature> {
+pub(crate) fn signature(transaction: &[u8]) -> Result<Signature> {
     TransactionView::try_new_unsanitized(transaction)
         .map(|transaction| transaction.signatures()[0])
         .map_err(Into::into)

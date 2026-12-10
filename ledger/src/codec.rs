@@ -8,7 +8,7 @@ use zstd::{
 };
 
 const COMPRESSION_LEVEL: i32 = 3;
-const DICTIONARY: &[u8] = include_bytes!(concat!(
+pub(crate) const DICTIONARY: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../assets/execution-details.dict"
 ));

@@ -32,6 +32,9 @@ pub mod request;
 pub mod schema;
 mod storage;
 
+#[cfg(feature = "testkit")]
+pub mod testkit;
+
 #[cfg(test)]
 mod tests;
 

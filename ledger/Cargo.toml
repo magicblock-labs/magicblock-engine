@@ -24,7 +24,7 @@ fjall = { workspace = true }
 flume = { workspace = true }
 memmap2 = { workspace = true }
 num_cpus = { workspace = true }
-oneshot = { workspace = true, features = ["std"] }
+oneshot = { workspace = true, features = ["async", "std"] }
 parking_lot = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 thiserror = { workspace = true }

@@ -7,6 +7,7 @@ use std::{path::PathBuf, time::Duration};
 
 use engine::{EngineError, ReplayError, testkit::TestEngine};
 use keeper::testkit::{corrupt, load_v42_data, signed_view, store_v42, v42_padded_value};
+use ledger::testkit::{discard_head_index, inspect_published};
 use nucleus::ledger::ACCOUNTSDB_SNAPSHOT_FILE;
 use solana_account::AccountMode;
 use solana_pubkey::Pubkey;
@@ -61,7 +62,7 @@ async fn assert_rejected_transaction(
 ///
 /// Dropping superblock 2's archive forces the restore back onto snapshot 1, so
 /// re-executing B crosses superblock 2's sealed checksum before C is rebuilt
-/// from the unsealed head. C must then remain deduplicated after replay.
+/// from the unindexed head. C must then remain deduplicated after replay.
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_rebuilds_state_after_counter_lag() {
     let mut te = TestEngine::new().await;
@@ -76,7 +77,8 @@ async fn replay_rebuilds_state_after_counter_lag() {
     );
     // B: K = 20 sealed into superblock 2; C increments K and lives only in the
     // ledger's unsealed head, past every archived snapshot.
-    te.execute(&[v42_padded_value(key, 20, 40)]).await.unwrap();
+    let (sealed_signature, sealed) = signed_view(&te, None, v42_padded_value(key, 20, 40));
+    te.execute(sealed.inner_data().as_ref().clone()).await.unwrap();
     let s2 = te.seal_and_archive().await;
     let (signature, transaction) =
         signed_view(&te, None, (E::acc(0) + E::lit(1)).compose(key, &[]));
@@ -88,9 +90,24 @@ async fn replay_rebuilds_state_after_counter_lag() {
         unsafe { te.checkpoint(None) }.unwrap();
     }
     te.advance(2).await;
+    te.sync().await;
+    assert!(te.transactions().get(signature).await.unwrap().is_some());
     let expected_clock = te.clock(te.blocks().latest());
     assert!(expected_clock.epoch > 0);
     let (dirs, authority) = te.close().await;
+
+    let ledger = dirs.ledger.path();
+    discard_head_index(ledger).unwrap();
+    let published = inspect_published(ledger, &[sealed_signature, signature].into()).unwrap();
+    let [sealed, tail] = published.transactions.as_slice() else {
+        panic!("expected the sealed and tail writes: {published:?}");
+    };
+    assert_eq!(sealed.signature, sealed_signature);
+    assert!(sealed.superblock < published.head);
+    assert_eq!(sealed.result, Some(Ok(())));
+    assert_eq!(tail.signature, signature);
+    assert_eq!(tail.superblock, published.head);
+    assert_eq!(tail.result, Some(Ok(())));
 
     // Lag only accountsdb's durable checkpoint in the closed store, preserving
     // valid account content and its checksum.
@@ -101,6 +118,8 @@ async fn replay_rebuilds_state_after_counter_lag() {
     std::fs::remove_file(&s2).unwrap();
 
     let te2 = TestEngine::with(dirs, authority).await;
+    assert!(te2.transactions().get(sealed_signature).await.unwrap().is_some());
+    assert!(te2.transactions().get(signature).await.unwrap().is_none());
     assert_eq!(te2.clock(te2.blocks().latest()), expected_clock);
     let stored: solana_sysvar::clock::Clock = te2
         .get_account(solana_sdk_ids::sysvar::clock::ID)
