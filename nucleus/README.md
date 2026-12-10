@@ -18,10 +18,12 @@ representation requires little-endian targets and padding-free payloads.
 authority and describes storage and pacing. Authority configuration contains the
 local private key and must be redacted before exposing serialized configuration.
 
-[Shutdown coordination](src/shutdown.rs) orders service termination and retains
-failures reported during draining. Dropping the manager requests cancellation but
-doesn't wait for durable completion. Request-owned execution replies remain local
-observations, independent of that service lifecycle.
+[Shutdown coordination](src/shutdown.rs) owns the join handles of registered
+native threads and Tokio tasks. `wait` observes a stop trigger; `terminate` signals
+each tier after the preceding tier has joined and combines the join outcomes.
+An earlier tier can have failed even if the next tier is signalled normally.
+Dropping the manager requests cancellation without joining the services or
+guaranteeing durable completion. Execution replies are independent of this lifecycle.
 
 ## Feature boundaries
 

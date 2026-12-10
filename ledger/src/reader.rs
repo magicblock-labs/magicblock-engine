@@ -513,7 +513,7 @@ impl ReadBuffers {
     }
 }
 
-fn signature(transaction: &[u8]) -> Result<Signature> {
+pub(crate) fn signature(transaction: &[u8]) -> Result<Signature> {
     TransactionView::try_new_unsanitized(transaction)
         .map(|transaction| transaction.signatures()[0])
         .map_err(Into::into)
@@ -525,7 +525,8 @@ unsafe impl Send for LedgerReader {}
 
 impl Ledger {
     /// Reads the first signature of each transaction after the last block boundary.
-    /// Call at startup before accepting new transactions.
+    /// The sequencer uses these to restore the hash of an unfinished block before
+    /// accepting new transactions.
     pub fn block_signatures(&self) -> Result<Vec<Signature>> {
         let superblock = self
             .superblock(self.meta.head())
@@ -551,7 +552,8 @@ impl Ledger {
     }
 }
 
-/// A sequential view of a shared file that owns its read offset.
+/// Reads sequentially without changing the shared file offset. Each scan can
+/// advance independently, even when readers use the same open file.
 struct BlockstoreScan<'a> {
     file: &'a File,
     offset: u64,

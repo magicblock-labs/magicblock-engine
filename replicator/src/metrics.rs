@@ -9,8 +9,8 @@ use nucleus::metrics::{IntCounter, IntGauge, MetricOperation, MetricSpec, Operat
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 const OPERATION_TIME: MetricSpec = MetricSpec {
-    name: "replicator_operation_duration_micros",
-    help: "Replication operation duration distribution in microseconds.",
+    name: "replicator_operation_duration_seconds",
+    help: "Replication operation duration distribution in seconds.",
 };
 const CLIENT_STREAM_CONNECTED: MetricSpec = MetricSpec {
     name: "replicator_client_stream_connected",
@@ -21,7 +21,7 @@ const SERVER_CONNECTIONS: MetricSpec = MetricSpec {
     help: "Active replication server connection workers.",
 };
 const CLIENT_CONNECTION_ATTEMPTS: MetricSpec = MetricSpec {
-    name: "replicator_client_connection_attempts",
+    name: "replicator_client_connection_attempts_total",
     help: "Replication client connection attempts.",
 };
 

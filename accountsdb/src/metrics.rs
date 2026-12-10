@@ -12,44 +12,44 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 /// Account read outcomes.
 const READS: MetricSpec = MetricSpec {
-    name: "accountsdb_reads",
+    name: "accountsdb_reads_total",
     help: "Account reads by resolved result: volatile storage, persistent storage, or absent from both. Excludes existence checks and read errors.",
 };
 /// Borrowed account commit counter.
 const COMMITS: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_commits",
+    name: "accountsdb_persisted_commits_total",
     help: "Borrowed account commits into persisted storage.",
 };
 /// Fresh mapped-storage allocation counter.
 const ALLOCS: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_allocs",
+    name: "accountsdb_persisted_allocs_total",
     help: "Fresh allocations from the mapped persisted storage file.",
 };
 /// Persisted freelist reuse counter.
 const REALLOCS: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_reallocs",
+    name: "accountsdb_persisted_reallocs_total",
     help: "Allocations reused from the persisted freelist.",
 };
 /// Defragmentation relocation counter.
 const COMPACTIONS: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_compactions",
+    name: "accountsdb_persisted_compactions_total",
     help: "Persisted account relocations during defragmentation.",
 };
 /// Persisted account removal counter.
 const REMOVALS: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_removals",
+    name: "accountsdb_persisted_removals_total",
     help: "Persisted account removals.",
 };
 
 /// Persisted storage resize counter.
 const RESIZES: MetricSpec = MetricSpec {
-    name: "accountsdb_persisted_resizes",
+    name: "accountsdb_persisted_resizes_total",
     help: "Persisted storage file resizes.",
 };
-/// Operation latency histogram recorded in microseconds.
+/// Operation latency histogram recorded in seconds.
 const OPERATION_TIME: MetricSpec = MetricSpec {
-    name: "accountsdb_operation_duration_micros",
-    help: "Accountsdb operation duration distribution in microseconds.",
+    name: "accountsdb_operation_duration_seconds",
+    help: "AccountsDB operation duration distribution in seconds.",
 };
 
 /// Accountsdb operation used as a low-cardinality operation label.
@@ -182,7 +182,7 @@ struct Metrics {
     removals: IntCounter,
     /// Durable persisted storage resize counter.
     resizes: IntCounter,
-    /// Runtime operation duration and completion counters.
+    /// Operation duration histograms in seconds.
     operations: OperationCounters,
 }
 

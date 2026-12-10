@@ -37,7 +37,8 @@ use crate::{
 
 type ReplicationStream = BufReader<TcpStream>;
 
-/// Complete, authenticated work handed off in stream order.
+/// Authenticated work handed off in stream order. Metadata outside buffered work
+/// can be applied without waiting for a subsequent block boundary.
 pub(crate) enum ReplicationMessage {
     Block {
         entries: Vec<BlockEntry>,
@@ -46,14 +47,21 @@ pub(crate) enum ReplicationMessage {
     Metadata(Metadata),
 }
 
+/// An ordered part of a complete block. Metadata splits transaction batches
+/// because it must apply after earlier transactions and before later ones.
 pub(crate) enum BlockEntry {
     Transactions(Vec<VerifiedTransaction>),
     Metadata(Metadata),
 }
 
+/// Signed state records that do not close an execution block. Ingest authenticates
+/// them; the client applies them under an execution barrier.
 pub(crate) enum Metadata {
+    /// Check the persisted accounts against the seal and durably rotate the ledger.
     Superblock(Signed<SuperblockSeal>),
+    /// Install recorded rent and features and clear mirrored volatile accounts.
     Reset(Signed<Reset>),
+    /// Check persisted state without taking a snapshot or rotating the ledger.
     Checkpoint(Signed<Checkpoint>),
 }
 
@@ -79,7 +87,8 @@ pub(crate) enum IngestExit {
     Disconnected(wincode::io::ReadError),
 }
 
-/// Decodes and authenticates complete blocks on one connection.
+/// Buffers and verifies blocks on the socket thread. A rendezvous lets it read
+/// ahead by one block while the client applies the previous one.
 pub(crate) struct Ingest {
     /// Blocking stream for one authenticated connection.
     stream: ReplicationStream,
@@ -87,7 +96,7 @@ pub(crate) struct Ingest {
     tx: Sender<ReplicationMessage>,
     /// Authority-bound verifier used before handing off a complete block.
     verifier: TransactionVerifier,
-    /// Configured upstream signer for boundary and reset records.
+    /// Upstream signer trusted for blocks and metadata.
     authority: Pubkey,
 }
 
@@ -198,6 +207,7 @@ impl ReplicationClient {
     }
 
     async fn apply_metadata(&self, metadata: Metadata) -> Result<()> {
+        // A successful schedule only queues transactions. State checks need them to have executed.
         let _guard = self.engine.barrier().await?;
         match metadata {
             Metadata::Superblock(expected) => {
@@ -222,6 +232,7 @@ impl ReplicationClient {
         Ok(())
     }
 
+    /// Syncs the cursor after the last accepted message and holds it stable for the handshake.
     async fn resume(&self) -> Result<(BarrierHandle, BlockstorePosition)> {
         let guard = self.barrier().await?;
         self.superblocks().sync()?;
@@ -366,6 +377,8 @@ impl Ingest {
                 DecodedBlockstoreEntry::Checkpoint(record) => Metadata::Checkpoint(record),
             };
             let metadata = metadata.authenticate(&self.authority)?;
+            // Send metadata between blocks immediately. Once transactions are buffered,
+            // hold the metadata with them so it cannot overtake unsubmitted work.
             self.finish_transactions(&mut entries, &mut transactions)?;
             if !entries.is_empty() {
                 entries.push(BlockEntry::Metadata(metadata));

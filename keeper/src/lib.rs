@@ -241,13 +241,16 @@ impl Keeper {
         clock(&self.epoch_schedule, block)
     }
 
-    /// Flushes queued ledger work and then persisted accounts.
+    /// Fences queued ledger writes and indexes before flushing persisted accounts.
+    /// Does not save volatile accounts or stop any workers.
     pub fn sync(&self) -> Result<()> {
         self.superblocks().sync()?;
         self.accountsdb.flush(true).map_err(Into::into)
     }
 
-    /// Registers final storage synchronization after the execution workers stop.
+    /// Registers final storage synchronization after execution stops. Set `dump`
+    /// to save volatile accounts for restart, as followers do. An abort skips this
+    /// finalizer because execution may not have joined.
     pub fn spawn_shutdown(self: &Arc<Self>, shutdown: &mut ShutdownManager, dump: bool) {
         let state = self.clone();
         shutdown.spawn_async(Service::Storage, move |shutdown| async move {
@@ -291,7 +294,8 @@ impl Keeper {
         self.apply_reset(&reset.payload)
     }
 
-    /// Applies rent and discards volatile state without appending; execution and simulation must be quiesced.
+    /// Restores recorded rent and features and clears mirrored accounts without
+    /// appending a reset. Execution and simulation must be quiesced.
     pub fn apply_reset(&self, reset: &Reset) -> Result<()> {
         let mut features = FeatureSet::default();
         for id in &reset.features {

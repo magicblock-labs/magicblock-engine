@@ -52,7 +52,7 @@ struct ReplicationServer {
     connection: TcpStream,
     /// Stops transfers when there won't be an appender EOF to drain to.
     abort: CancellationToken,
-    /// Latest published cursor; closes after the appender's final sync.
+    /// Latest published cursor; the channel closes when the appender exits.
     updates: watch::Receiver<BlockstorePosition>,
     /// Engine whose local signer authenticates responses and whose ledger is served.
     #[deref]
@@ -279,8 +279,7 @@ impl ReplicationServer {
         Ok((action, lease))
     }
 
-    /// Falls back to the newest retained superblock that has a staged accountsdb
-    /// snapshot, used when the follower's cursor is no longer streamable.
+    /// Selects the newest completed snapshot still available for bootstrap.
     fn snapshot(&self) -> Result<Option<ReplicationAction>> {
         for superblock in self.ledger().iter() {
             let path = superblock.directory.join(ACCOUNTSDB_SNAPSHOT_FILE);
@@ -299,7 +298,7 @@ impl ReplicationServer {
         Ok(None)
     }
 
-    /// Sends every durable byte between the current cursor and `target`.
+    /// Sends every published byte through `target`, including any skipped cursor updates.
     fn advance(&mut self, transfer: &mut Transfer, target: BlockstorePosition) -> Result<()> {
         let _timer = metrics::time(Operation::ServerAdvance);
         if target <= transfer.position() {

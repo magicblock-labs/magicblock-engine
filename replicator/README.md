@@ -7,15 +7,25 @@ configured source authority rather than consensus between peers.
 
 ## Stream processing
 
-The source dispatcher serves retained [ledger history](../ledger/README.md).
-The follower authenticates inputs, schedules transactions in stream order, and
-submits upstream blocks through Engine's ordered execution queue. Block validation checks
-ordered transaction history; superblocks and checksum checkpoints also compare
-persisted state. Source signatures are retained unchanged.
+The source dispatcher serves published [ledger bytes](../ledger/README.md).
+Follower ingest collects transactions through their signed block boundary and
+verifies them before handing the block to the client. The client schedules the
+transactions and submits the closing block in queue order. The sequencer checks
+the parent and transaction hash against the local chain. Replicated records
+retain their upstream signatures.
 
-State checks exclude volatile accounts and don't prove collision-free state identity.
-Checkpoints create neither snapshots nor forced disk synchronization. Invalid
-signatures and detected divergence are terminal replication errors.
+Not every signed record closes a block. **Metadata** means a superblock seal, a
+reset, or a checksum checkpoint. All three apply at their position in the stream,
+with execution and simulation paused. A seal checks persisted state and rotates
+the ledger; a reset installs the recorded rent and features and clears mirrored
+volatile accounts; a checkpoint checks persisted state without snapshotting or
+forcing a sync. Metadata arriving after buffered transactions stays with them
+until the block is complete. Between blocks it can be handed off on its own.
+
+State checks exclude volatile accounts, and matching checksums are not proof of
+identical state. Invalid signatures or detected divergence stop replication.
+Whole-block buffering is a handoff rule, not rollback: an error during application
+can leave entries already applied in local storage.
 
 ## Connecting a follower
 
@@ -38,29 +48,31 @@ must start with the same initial account state as the source. Followers of migra
 sources must wait externally until the first snapshot is available: replay alone
 cannot reconstruct imported initial accounts.
 
-Reconnect resumes after already applied work if the source accepts the synchronized
-ledger cursor for streaming. The source prefers an available snapshot for any
-cursor in superblock 1, even at a nonzero offset with history still retained.
-A snapshot can also replace pruned history. The follower stages the snapshot and
-requests a host restart. Reopening the same storage after shutdown installs the
-snapshot before streaming its tail. Snapshot progress can exceed locally retained
-transaction history.
+If the connection drops mid-block, the follower discards the incomplete block.
+Already accepted work finishes before the follower requests its synchronized local
+ledger cursor. If the source accepts the cursor for streaming, the follower receives
+only the remainder of any partially stored block. The sequencer restores the block's
+hash state from the durable prefix. Both peers must encode the same records
+identically, including the transaction compression policy.
 
-Upstream resets discard mirrored volatile state while preserving internal system
-accounts and authoritative state.
+The source prefers an available snapshot for any cursor in superblock 1, even at a
+nonzero offset with history still retained. A snapshot can also replace pruned
+history. The follower stages the snapshot and returns `ShutdownReason::RestartRequired`
+to the host. Stop the services and reopen the same storage to install the snapshot
+before streaming its tail. Snapshot progress can exceed locally retained transaction
+history.
 
-The follower buffers incoming transactions until their authenticated block
-boundary arrives. On shutdown or transport loss it drops the incomplete buffer,
-finishes any block already accepted, and resumes from the resulting durable
-cursor. If startup recovers a durable prefix of a block and the source accepts
-the cursor for streaming, the sequencer restores the hash state and the client
-receives only the remainder. Application errors stop replication and preserve
-both local stores.
+## Shutdown
 
-The appender publishes the final durable cursor and closes the cursor stream.
-Established connections drain through that cursor using the normal TCP I/O
-timeouts. The dispatcher stops accepting and joins its workers, reporting
-transfer failures observed during the drain.
+The follower stops accepting handoffs, finishes any work it already accepted,
+and syncs the resulting cursor. It does not wait for the source to send another
+block boundary.
+
+During coordinated source shutdown, the appender publishes the final cursor and
+closes the cursor stream. The dispatcher joins established streams after they send
+through that cursor or fail. Socket I/O timeouts still apply; there is no additional
+drain deadline or acknowledgement from the follower. Stopping the dispatcher on
+its own does not wait for the appender to produce a final cursor.
 
 The [client](src/client.rs) owns ordered ingestion and recovery; the
 [server](src/server.rs) selects streams or snapshots. [Protocol framing](src/protocol.rs)

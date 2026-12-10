@@ -118,19 +118,19 @@ pub trait MetricOperation: Copy {
     }
 }
 
-/// Runtime operation duration histogram sharing one `op` label.
+/// Runtime operation duration histogram in seconds sharing one `op` label.
 pub struct OperationCounters(HistogramVec);
 
-/// Operation duration histogram buckets, in microseconds.
-const OPERATION_BUCKETS_MICROS: [f64; 8] =
-    [50.0, 200.0, 800.0, 3_200.0, 12_800.0, 51_200.0, 204_800.0, 1_000_000.0];
+/// Operation duration histogram buckets, in seconds.
+const OPERATION_BUCKETS_SECONDS: [f64; 8] =
+    [0.000_05, 0.000_2, 0.000_8, 0.003_2, 0.012_8, 0.051_2, 0.204_8, 1.0];
 
 impl OperationCounters {
     /// Builds the duration histogram collector.
-    pub fn new(micros: MetricSpec) -> Self {
-        let opts = HistogramOpts::new(micros.name, micros.help)
+    pub fn new(spec: MetricSpec) -> Self {
+        let opts = HistogramOpts::new(spec.name, spec.help)
             .namespace(NAMESPACE)
-            .buckets(OPERATION_BUCKETS_MICROS.to_vec());
+            .buckets(OPERATION_BUCKETS_SECONDS.to_vec());
         Self(histogram_vec(opts, &["op"]))
     }
 
@@ -166,12 +166,12 @@ impl OperationTimer<'static> {
 }
 
 impl Drop for OperationTimer<'_> {
-    /// Records elapsed microseconds when the timer leaves scope.
+    /// Records elapsed seconds when the timer leaves scope.
     fn drop(&mut self) {
         let Some(counters) = self.counters else {
             return;
         };
-        let elapsed = self.started.elapsed().as_micros() as f64;
+        let elapsed = self.started.elapsed().as_secs_f64();
         counters.0.with_label_values(&[self.op]).observe(elapsed);
     }
 }

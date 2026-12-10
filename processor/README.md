@@ -21,16 +21,18 @@ on notification consumption.
 
 ## Execution boundaries
 
-Blocks drain preceding execution before publication. Replication validates the
-ordered history while retaining upstream signatures. Recovery replay applies
-account changes and restores cached results without appending duplicate history
-or publishing live transaction notifications.
+Locally paced block boundaries come from the sequencer's timer. External and
+replay boundaries arrive in transaction queue order. At each boundary the
+sequencer drains preceding execution before advancing the block environment.
+Replication validates the ordered history while retaining upstream signatures.
+Recovery replay applies account changes and restores cached results without
+appending duplicate history or publishing live transaction notifications.
 
-Snapshots and checksums require a stable state beyond a queue drain. An execution
-barrier drains in-flight work and prevents later execution until released.
+An execution barrier drains preceding execution and simulation, then pauses both
+until the caller releases it. Drop the barrier before waiting for shutdown.
 For locally produced blocks, the sequencer samples a due checkpoint or captures a
-snapshot before admitting the next slot’s work. Shutdown closes ingress and drains
-queued execution before syncing storage.
+snapshot before admitting the next slot's work. On shutdown, the sequencer closes
+its request queue and drains accepted execution before the manager joins the workers.
 
 The execution path also relies on barrier exclusion to prevent relocation of
 borrowed account storage. Simulation runs independently and retains its own reader
@@ -45,7 +47,8 @@ heap requests must pass sanitization. Legacy, v0, and private Magicblock transac
 use compute-budget instructions. All versions execute without fees.
 
 Simulation shares the runtime environment but loads owned account copies. It
-returns an execution record without account writeback or history append.
+returns an execution record without account writeback or history append. The
+simulator stops after its current work and drops any queued simulations.
 
 [Dependency tracking](src/sequencer/order.rs) defines ordering; the
 [executor](src/executor.rs) joins SVM execution to commit. [SVM setup](src/svm.rs)

@@ -201,6 +201,7 @@ impl Sequencer {
             tokio::select! {
                 biased;
 
+                // A pending tick must not start another block close before the final drain.
                 _ = shutdown.signalled(), if !draining => {
                     self.input.requests.close();
                     draining = true;

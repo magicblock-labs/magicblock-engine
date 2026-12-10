@@ -49,6 +49,7 @@ solana-zk-elgamal-proof-program = { workspace = true, features = ["agave-unstabl
 
 [dev-dependencies]
 keeper = { workspace = true, features = ["testkit"] }
+ledger = { workspace = true, features = ["testkit"] }
 magicblock-engine = { path = ".", features = ["testkit"] }
 nucleus = { workspace = true, features = ["testkit"] }
 v42-calculator-interface = { workspace = true, features = ["builder"] }

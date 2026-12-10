@@ -8,10 +8,10 @@ use nucleus::metrics::{IntCounter, IntGauge, MetricOperation, MetricSpec, Operat
 /// Process-wide processor metrics registered in the default Prometheus registry.
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
-/// Operation latency histogram recorded in microseconds.
+/// Operation latency histogram recorded in seconds.
 const OPERATION_TIME: MetricSpec = MetricSpec {
-    name: "processor_operation_duration_micros",
-    help: "Processor operation duration distribution in microseconds.",
+    name: "processor_operation_duration_seconds",
+    help: "Processor operation duration distribution in seconds.",
 };
 /// Executors currently running transactions.
 const BUSY_EXECUTORS: MetricSpec = MetricSpec {
@@ -25,17 +25,17 @@ const BLOCKED_TRANSACTIONS: MetricSpec = MetricSpec {
 };
 /// Transactions registered with an ordering dependency.
 const ORDERING_DEPENDENCIES: MetricSpec = MetricSpec {
-    name: "processor_ordering_dependencies",
+    name: "processor_ordering_dependencies_total",
     help: "Transactions registered with at least one unfinished account ordering dependency.",
 };
 /// Failed transaction counter grouped by terminal failure kind.
 const FAILED_TRANSACTIONS: MetricSpec = MetricSpec {
-    name: "processor_failed_transactions",
+    name: "processor_failed_transactions_total",
     help: "Failed transactions by kind: dropped at sequencer admission or failed during execution.",
 };
 /// Accepted no-op copies into frozen undelegating account data.
 const MEMCPY_FALLBACKS: MetricSpec = MetricSpec {
-    name: "processor_memcpy_fallbacks",
+    name: "processor_memcpy_fallbacks_total",
     help: "Accepted identical-byte memcpy fallbacks for undelegating accounts, including simulations.",
 };
 
@@ -113,7 +113,7 @@ pub(crate) fn memcpy_fallback() {
 
 /// Owns all Prometheus collectors registered by processor.
 struct Metrics {
-    /// Runtime operation duration and completion counters.
+    /// Operation duration histograms in seconds.
     operations: OperationCounters,
     /// Executors currently running transactions.
     busy_executors: IntGauge,

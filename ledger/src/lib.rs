@@ -32,6 +32,9 @@ pub mod request;
 pub mod schema;
 mod storage;
 
+#[cfg(feature = "testkit")]
+pub mod testkit;
+
 #[cfg(test)]
 mod tests;
 
@@ -75,7 +78,8 @@ pub struct Ledger {
 impl Ledger {
     /// Opens ledger files and starts appender, indexer, and reader services.
     ///
-    /// Call from a Tokio runtime, which sends the ledger workers' stop requests.
+    /// Call from a Tokio runtime and keep it alive until shutdown. A registered
+    /// task queues stop requests even if callers still hold clones of the senders.
     pub fn init(
         directory: impl AsRef<Path>,
         size_limit: u64,
@@ -90,7 +94,7 @@ impl Ledger {
         let (index_tx, index_rx) = flume::bounded(INDEXER_QUEUE_CAPACITY);
         let indexer = LedgerIndexer::new(ledger.clone(), index_rx)?;
         shutdown.spawn_native(Service::LedgerIndexer, move |_| indexer.run().into())?;
-        // Register the stop owner first so a partial startup can still shut down.
+        // The stop task must already be registered if the appender or a reader fails to start.
         let appends = appender_tx.clone();
         let reads = reader_tx.clone();
         shutdown.spawn_async(Service::LedgerStop, move |stop| async move {
@@ -297,12 +301,14 @@ impl LedgerHandle {
         self.ledger.meta.head()
     }
 
-    /// Position of the next byte to append: active superblock plus its published cursor.
+    /// Next byte after the published blockstore prefix. Buffered writes can be ahead of it.
     pub fn position(&self) -> BlockstorePosition {
         *self.positions.borrow()
     }
 
-    /// Watches the latest published cursor until the appender exits.
+    /// Watches the latest published cursor until the appender exits. The initial
+    /// cursor is available immediately; later updates can coalesce. Closure alone
+    /// does not tell the receiver whether the final sync succeeded.
     pub fn subscribe_positions(&self) -> watch::Receiver<BlockstorePosition> {
         let mut positions = self.positions.clone();
         positions.mark_unchanged();
