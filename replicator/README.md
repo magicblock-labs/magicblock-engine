@@ -9,7 +9,7 @@ configured source authority rather than consensus between peers.
 
 The source dispatcher serves retained [ledger history](../ledger/README.md).
 The follower authenticates inputs, schedules transactions in stream order, and
-feeds upstream blocks into Engine's external pacemaker. Block validation checks
+submits upstream blocks through Engine's ordered execution queue. Block validation checks
 ordered transaction history; superblocks and checksum checkpoints also compare
 persisted state. Source signatures are retained unchanged.
 

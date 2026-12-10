@@ -1,22 +1,19 @@
 #![doc = include_str!("../README.md")]
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 use derive_more::Deref;
 use keeper::{Keeper, builder::KeeperBuilder, error::KeeperError};
 use ledger::schema::{DecodedBlockstoreEntry, blockstore::TransactionDecoder};
 use magic_root_program::entrypoint::MagicRootEntrypoint;
 use nucleus::{
-    runtime::{self, BarrierGuard, BarrierHandle, BlockInput, SequencerHandle},
+    runtime::{self, BarrierHandle, BlockInput, SequencerHandle},
     shutdown::{Service, ShutdownManager, ShutdownReason},
 };
-use processor::{SequencerMessage, sequencer::Sequencer};
+use processor::{
+    SequencerMessage,
+    sequencer::{Mode, Sequencer},
+};
 use solana_compute_budget_program::Entrypoint as ComputeBudget;
 use solana_program_runtime::{
     invoke_context::BuiltinFunctionWithContext,
@@ -31,7 +28,6 @@ use tracing::{error, info};
 
 mod accessor;
 mod error;
-pub mod pacemaker;
 mod transaction;
 
 #[cfg(feature = "testkit")]
@@ -42,8 +38,6 @@ pub use error::{EngineError, ReplayError, Result};
 pub use magic_root_interface::PostFinalize;
 pub use transaction::{IntoTransactionView, TransactionVerifier, VerifiedTransaction};
 
-use crate::pacemaker::{ExternalPacer, PaceMaker};
-
 /// Top-level engine handle: owns the durable state and the sequencer submission
 /// channels.
 #[derive(Deref, Clone)]
@@ -53,19 +47,25 @@ pub struct Engine {
     state: Arc<Keeper>,
     /// Submission handle into the sequencer's execution and simulation channels.
     sequencer: SequencerHandle,
-    /// Rejects new transactions once coordinated shutdown begins.
-    terminating: Arc<AtomicBool>,
 }
 
 impl Engine {
-    /// Builds and starts the engine.
-    ///
-    /// Opens and validates storage through Keeper. If recovered account state
-    /// trails the ledger, replays retained entries to restore account state and
-    /// cached results before starting live execution and block pacing.
-    pub async fn new(
+    /// Opens and recovers storage, then starts an internally paced engine.
+    pub async fn new(builder: KeeperBuilder, shutdown: &mut ShutdownManager) -> Result<Self> {
+        Self::start(builder, Mode::Internal, shutdown).await
+    }
+
+    /// Opens and recovers storage without starting a block timer.
+    pub async fn new_external(
+        builder: KeeperBuilder,
+        shutdown: &mut ShutdownManager,
+    ) -> Result<ExternalEngine> {
+        Self::start(builder, Mode::External, shutdown).await.map(ExternalEngine)
+    }
+
+    async fn start(
         mut builder: KeeperBuilder,
-        pacer: Option<ExternalPacer>,
+        mode: Mode,
         shutdown: &mut ShutdownManager,
     ) -> Result<Self> {
         let cache = Arc::new(ProgramCache::default());
@@ -95,42 +95,17 @@ impl Engine {
             let entry = ProgramCacheEntry::new_builtin(*builtin);
             cache.assign_program(id, entry.into());
         }
-        let blockstore = builder.blockstore;
         let rent = builder.rent.clone();
         let state = Arc::new(builder.build(shutdown).await?);
         Self::try_replay(&state, &cache, cpus).await?;
-        if pacer.is_none() {
+        if mode == Mode::Internal {
             state.reset(rent)?;
         }
-        let (service, sequencer) = Sequencer::new(cpus / 2, state.clone(), cache, shutdown, false)?;
+        let (service, sequencer) = Sequencer::new(cpus / 2, state.clone(), cache, shutdown, mode)?;
         service.spawn()?;
-        let terminating = Arc::new(AtomicBool::new(false));
-        let engine = Self { state, sequencer, terminating };
-        PaceMaker::spawn(engine.clone(), pacer, blockstore, shutdown)?;
+        let engine = Self { state, sequencer };
         info!(authority = %engine.authority(), cpus, "engine started");
         Ok(engine)
-    }
-
-    /// Quiesces execution, closes durable state, and waits for snapshot exports.
-    ///
-    /// Work ahead of the terminal marker drains before storage closes. Submissions
-    /// queued behind it are dropped when the sequencer exits, even if queueing was
-    /// acknowledged; their execution waiters receive channel errors.
-    ///
-    /// `dump` serializes chain-mirrored state for an externally paced replica to
-    /// restore on its next open. Internally paced leaders clear that state
-    /// during startup instead.
-    pub async fn shutdown(&self, dump: bool) -> Result<()> {
-        info!(dump, "shutting down the engine");
-        self.terminating.store(true, Ordering::Release);
-        let _guard = self.pause(SequencerMessage::Shutdown).await?;
-        let dumped = if dump {
-            self.accounts().dump(None).map_err(KeeperError::from)
-        } else {
-            Ok(())
-        };
-        let synced = self.sync(true);
-        dumped.and(synced).map_err(Into::into)
     }
 
     /// Waits for exclusive account-mutation ownership. An idle accessor releases
@@ -203,16 +178,8 @@ impl Engine {
 
     /// Drains execution and simulation, keeping both paused until the handle is dropped.
     pub async fn barrier(&self) -> Result<BarrierHandle> {
-        self.pause(SequencerMessage::Barrier).await
-    }
-
-    /// Submits a barrier-bearing message and retains its release handle after acknowledgment.
-    async fn pause(
-        &self,
-        message: impl FnOnce(BarrierGuard) -> SequencerMessage,
-    ) -> Result<BarrierHandle> {
         let (controller, guard) = runtime::barrier();
-        self.sequencer.send(message(guard)).await?;
+        self.sequencer.send(SequencerMessage::Barrier(guard)).await?;
         controller.acknowledged.await?;
         Ok(controller.released)
     }
@@ -273,14 +240,15 @@ impl Engine {
         };
         let mut shutdown = ShutdownManager::default();
         let mut sh = shutdown.handle(Service::LedgerReplayer);
-        let (service, sequencer) =
-            Sequencer::new(cpus, state.clone(), cache.clone(), &mut shutdown, true)?;
+        let (service, sequencer) = Sequencer::new(
+            cpus,
+            state.clone(),
+            cache.clone(),
+            &mut shutdown,
+            Mode::Replay,
+        )?;
         service.spawn()?;
-        let engine = Self {
-            state: state.clone(),
-            sequencer,
-            terminating: Default::default(),
-        };
+        let engine = Self { state: state.clone(), sequencer };
         // Expand at consumption so queued entries retain their stored size.
         let mut decoder = TransactionDecoder::default();
         while let Some(entry) = replayer.rx.recv().await {
@@ -310,6 +278,26 @@ impl Engine {
         info!(slot, duration = ?timer.elapsed(), "ledger replay complete");
         sh.terminate(ShutdownReason::Signalled);
         shutdown.terminate().await;
+        Ok(())
+    }
+}
+
+/// An engine whose block boundaries are supplied by the caller.
+#[derive(Clone, Deref)]
+pub struct ExternalEngine(Engine);
+
+impl ExternalEngine {
+    /// Applies an externally paced boundary in the transaction queue's order.
+    ///
+    /// The caller must authenticate replay records before submitting them.
+    /// Completion confirms application, not durable synchronization.
+    pub async fn submit_block(&self, block: BlockInput) -> Result<()> {
+        let (submitted, finished) = oneshot::channel();
+        self.0
+            .sequencer
+            .send(SequencerMessage::Block { block, tx: Some(submitted) })
+            .await?;
+        finished.await?;
         Ok(())
     }
 }

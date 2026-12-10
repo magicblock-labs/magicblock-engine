@@ -18,8 +18,7 @@ use tracing::debug;
 
 use crate::{Result, Simulation, SimulatorMessage, svm::SvmContext};
 
-/// Worker that simulates transactions against current state without committing.
-pub struct TransactionSimulator {
+pub(crate) struct TransactionSimulator {
     /// Inbound channel of simulation requests and block boundaries.
     rx: Receiver<SimulatorMessage>,
     /// SVM batch processor and per-block environment driving simulation.
@@ -32,7 +31,7 @@ pub struct TransactionSimulator {
 
 impl TransactionSimulator {
     /// Builds the SVM environment and spawns the simulator on its own thread.
-    pub fn spawn(
+    pub(crate) fn spawn(
         state: Arc<Keeper>,
         cache: Arc<ProgramCache>,
         shutdown: &mut ShutdownManager,

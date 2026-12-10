@@ -102,9 +102,8 @@ async fn dispatcher(addr: SocketAddr, leader: &TestEngine, allowed: &[Pubkey]) -
 
 /// Registers a replication client with the follower lifecycle manager.
 fn replicate(addr: SocketAddr, follower: &mut TestEngine) {
-    let engine = follower.clone();
-    let pacer = follower.pacer();
-    ReplicationClient::spawn(addr, engine, pacer, follower.shutdown()).unwrap();
+    let engine = follower.external().clone();
+    ReplicationClient::spawn(addr, engine, follower.shutdown()).unwrap();
 }
 
 /// Subscribes before starting replication so the first published position cannot be missed.
@@ -460,7 +459,7 @@ async fn internally_paced_replication_persists_across_restart() {
         local: Arc::new(Keypair::new()),
         remote: Some(leader_authority.local.pubkey()),
     };
-    let leader = engine(leader_authority, &seed, Pacing::Internal).await;
+    let mut leader = engine(leader_authority, &seed, Pacing::Internal).await;
     let mut follower = engine(follower_authority, &seed, Pacing::External).await;
 
     let mut snapshots = leader.accounts().subscribe_snapshots().await;
@@ -497,7 +496,21 @@ async fn internally_paced_replication_persists_across_restart() {
 
     dispatcher.terminate().await;
     follower.close().await;
-    leader.close().await;
+    let engine = leader.clone();
+    let barrier = engine.barrier().await.unwrap();
+    let last_slot = engine.blocks().latest().slot;
+    {
+        let shutdown = leader.shutdown().terminate();
+        tokio::pin!(shutdown);
+        // Keep the sequencer parked until the manager has signalled it to stop ticking.
+        assert!(time::timeout(Duration::from_millis(100), shutdown.as_mut()).await.is_err());
+        drop(barrier);
+        assert_eq!(
+            time::timeout(TIMEOUT, shutdown).await.unwrap().exit_code(),
+            0
+        );
+    }
+    assert_eq!(engine.blocks().latest().slot, last_slot + 1);
 }
 
 /// Catches up across sealed superblocks, resumes from the durable cursor without
@@ -524,7 +537,7 @@ async fn streams_and_resumes_without_duplicate_application() {
     let initial = follower.superblocks().position();
     let mut denied_dispatcher = dispatcher(upstream, &leader, &[]).await;
     let mut rejected = ShutdownManager::default();
-    ReplicationClient::spawn(upstream, follower.clone(), follower.pacer(), &mut rejected).unwrap();
+    ReplicationClient::spawn(upstream, follower.external().clone(), &mut rejected).unwrap();
     time::timeout(TIMEOUT, rejected.wait())
         .await
         .expect("denied replication client terminates in time");

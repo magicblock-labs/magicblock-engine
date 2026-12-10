@@ -8,8 +8,7 @@ use std::{
 
 use derive_more::Deref;
 use engine::{
-    Engine, EngineError, TransactionAccessor, TransactionVerifier, VerifiedTransaction,
-    pacemaker::ExternalBlock,
+    EngineError, ExternalEngine, TransactionAccessor, TransactionVerifier, VerifiedTransaction,
 };
 use flume::{Receiver, Sender, TrySendError};
 use ledger::{
@@ -25,7 +24,7 @@ use nucleus::{
     shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
 };
 use solana_pubkey::Pubkey;
-use tokio::{runtime, sync::mpsc::Sender as PacerSender, time};
+use tokio::{runtime, time};
 use tracing::{info, warn};
 
 use crate::{
@@ -112,24 +111,21 @@ pub(crate) struct Ingest {
 pub struct ReplicationClient {
     /// Engine receiving replicated state.
     #[deref]
-    engine: Engine,
+    engine: ExternalEngine,
     /// Leader endpoint reused for reconnects.
     addr: SocketAddr,
-    /// External block source for the follower pacemaker.
-    pacer: PacerSender<ExternalBlock>,
 }
 
 impl ReplicationClient {
     /// Starts the follower worker; connection failures are reported through shutdown management.
     pub fn spawn(
         addr: SocketAddr,
-        engine: Engine,
-        pacer: PacerSender<ExternalBlock>,
+        engine: ExternalEngine,
         shutdown: &mut ShutdownManager,
     ) -> Result<()> {
         metrics::init();
         let shutdown = shutdown.handle(Service::ReplicationClient);
-        let client = Self { engine, addr, pacer };
+        let client = Self { engine, addr };
         let rt = runtime::Builder::new_current_thread().enable_time().build()?;
         thread::Builder::new()
             .name("replication-client".into())
@@ -214,9 +210,11 @@ impl ReplicationClient {
                 }
                 ReplicationMessage::Verified(batch) => self.schedule(batch).await?,
                 ReplicationMessage::Block(block) => {
-                    let (external, guard) = ExternalBlock::new(BlockInput::Replay(block));
-                    self.pacer.send(external).await.map_err(EngineError::from)?;
-                    time::timeout(IO_TIMEOUT, guard).await?.map_err(EngineError::from)?;
+                    time::timeout(
+                        IO_TIMEOUT,
+                        self.engine.submit_block(BlockInput::Replay(block)),
+                    )
+                    .await??;
                     if draining {
                         let (_guard, position) = self.resume().await?;
                         return Ok(ControlExit::Boundary(position));

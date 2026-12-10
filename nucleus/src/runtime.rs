@@ -55,16 +55,6 @@ pub enum BlockInput {
     Replay(Signed<Block>),
 }
 
-impl BlockInput {
-    /// Unsigned boundary used to advance execution and simulation.
-    pub fn payload(&self) -> Block {
-        match self {
-            Self::Production(block) => *block,
-            Self::Replay(block) => **block,
-        }
-    }
-}
-
 /// Work item handed to the transaction sequencer.
 #[derive(From)]
 pub enum SequencerMessage {
@@ -77,23 +67,10 @@ pub enum SequencerMessage {
         /// Optional acknowledgment after validation and application.
         tx: Option<oneshot::Sender<()>>,
     },
-    /// Finalize and acknowledge a production boundary, then pause execution.
-    Checkpoint {
-        /// Production block boundary to finalize.
-        block: Block,
-        /// Optional acknowledgment after validation and application.
-        tx: Option<oneshot::Sender<()>>,
-        /// Pauses execution after the boundary until released.
-        guard: BarrierGuard,
-    },
     /// Quiesce the sequencer and all its executors until released — used to take
     /// a consistent snapshot at superblock boundaries (see ledger replay and
     /// `finalize_superblock`).
     Barrier(BarrierGuard),
-    /// Close execution ingress and drain scheduled work, then pause until released.
-    /// Submissions queued behind this marker are dropped when the sequencer exits.
-    #[from(skip)]
-    Shutdown(BarrierGuard),
 }
 
 /// Quiescence barrier handed to a running service.
