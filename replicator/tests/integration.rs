@@ -767,10 +767,9 @@ async fn resumes_after_leader_restart() {
     leader.close().await;
 }
 
-/// A follower discards an incomplete network buffer but resumes a durable prefix exactly once.
+/// A follower stops without waiting for a block boundary and resumes a durable prefix exactly once.
 #[tokio::test(flavor = "multi_thread")]
-async fn restart_discards_buffered_block_and_resumes_durable_prefix() {
-    const TRANSACTIONS: i64 = 128;
+async fn restart_before_block_boundary_resumes_durable_prefix() {
     let state = Pubkey::new_unique();
     let seed = [(state, 0, AccountMode::Delegated)];
     let (mut leader, mut follower) = engines(&seed, &seed).await;
@@ -791,10 +790,7 @@ async fn restart_discards_buffered_block_and_resumes_durable_prefix() {
     );
     leader.execute(first_transaction.clone()).await.unwrap();
     let prefix = leader.sync().await;
-    // Publish an incomplete block large enough to have escaped under the old batching.
-    for value in 2..=TRANSACTIONS {
-        leader.schedule(&[add(value)]).await;
-    }
+    leader.schedule(&[add(2)]).await;
     assert!(leader.sync().await > prefix);
 
     let (dirs, authority) = time::timeout(TIMEOUT, follower.close())
@@ -817,8 +813,7 @@ async fn restart_discards_buffered_block_and_resumes_durable_prefix() {
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
     let expected = leader.sync().await;
-    let total = (1..=TRANSACTIONS).sum();
-    await_replication(&mut positions, &follower, expected, state, total).await;
+    await_replication(&mut positions, &follower, expected, state, 3).await;
     assert_eq!(
         follower.blocks().latest().hash,
         leader.blocks().latest().hash

@@ -38,12 +38,13 @@ must start with the same initial account state as the source. Followers of migra
 sources must wait externally until the first snapshot is available: replay alone
 cannot reconstruct imported initial accounts.
 
-Reconnect resumes after already applied work while preserving stream order. A
-synchronized ledger position is sufficient while the source retains the required
-history. Otherwise the follower stages an available snapshot and requests a host
-restart. The host must drain services and reopen the same storage; reopening
-installs the snapshot before consuming its remaining tail. Snapshot progress can
-exceed locally retained transaction history.
+Reconnect resumes after already applied work if the source accepts the synchronized
+ledger cursor for streaming. The source prefers an available snapshot for any
+cursor in superblock 1, even at a nonzero offset with history still retained.
+A snapshot can also replace pruned history. The follower stages the snapshot and
+requests a host restart. Reopening the same storage after shutdown installs the
+snapshot before streaming its tail. Snapshot progress can exceed locally retained
+transaction history.
 
 Upstream resets discard mirrored volatile state while preserving internal system
 accounts and authoritative state.
@@ -51,9 +52,10 @@ accounts and authoritative state.
 The follower buffers incoming transactions until their authenticated block
 boundary arrives. On shutdown or transport loss it drops the incomplete buffer,
 finishes any block already accepted, and resumes from the resulting durable
-cursor. If startup recovers a durable prefix of a block, the sequencer restores
-its hash state and the client receives only the remainder. Application errors
-stop replication and preserve both local stores.
+cursor. If startup recovers a durable prefix of a block and the source accepts
+the cursor for streaming, the sequencer restores the hash state and the client
+receives only the remainder. Application errors stop replication and preserve
+both local stores.
 
 The appender publishes the final durable cursor and closes the cursor stream.
 Established connections drain through that cursor using the normal TCP I/O

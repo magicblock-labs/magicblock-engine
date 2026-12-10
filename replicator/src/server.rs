@@ -198,29 +198,31 @@ impl ReplicationServer {
                     ReplicationError::StreamActive => HandshakeResponse::StreamActive,
                     other => HandshakeResponse::Err(other.to_string()),
                 };
-                self.respond(response)?;
+                self.respond(response);
                 return Ok(());
             }
         };
+
+        let response = match &action {
+            ReplicationAction::Snapshot { meta, .. } => HandshakeResponse::Snapshot(*meta),
+            ReplicationAction::Stream(_) => HandshakeResponse::Stream(*self.updates.borrow()),
+        };
+        if !self.respond(response) {
+            return Ok(());
+        }
 
         let mut transfer = match action {
             ReplicationAction::Snapshot { mut archive, meta } => {
                 let _timer = metrics::time(Operation::ServerSendSnapshot);
                 info!(?meta, "sending replication snapshot");
-                let response = HandshakeResponse::Snapshot(meta);
-                self.respond(response)?;
                 send_range(&mut archive, &mut self.connection, 0, meta.len)?;
                 return Ok(());
             }
-            ReplicationAction::Stream(transfer) => {
-                let current = *self.updates.borrow();
-                self.respond(HandshakeResponse::Stream(current))?;
-                // Catch-up is the first iteration of the same loop as the live tail.
-                self.updates.mark_changed();
-                transfer
-            }
+            ReplicationAction::Stream(transfer) => transfer,
         };
 
+        // Catch-up is the first iteration of the same loop as the live tail.
+        self.updates.mark_changed();
         loop {
             tokio::select! {
                 biased;
@@ -237,10 +239,15 @@ impl ReplicationServer {
         }
     }
 
-    /// Signs and writes a leader handshake response with the local engine signer.
-    fn respond(&mut self, response: HandshakeResponse) -> Result<()> {
-        let handshake = Handshake::new(self.signer(), response)?;
-        protocol::write(&mut self.connection, &handshake)
+    /// Reports whether the signed response was sent. A failed handshake has no transfer to drain.
+    fn respond(&mut self, response: HandshakeResponse) -> bool {
+        let sent = Handshake::new(self.signer(), response)
+            .and_then(|handshake| protocol::write(&mut self.connection, &handshake));
+        if let Err(error) = sent {
+            warn!(%error, "failed to send replication handshake response");
+            return false;
+        }
+        true
     }
 
     /// Prefers a snapshot for fresh followers; otherwise resumes retained history.
