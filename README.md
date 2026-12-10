@@ -119,20 +119,22 @@ host-managed restart. This is execution replication, not consensus between peers
 
 ### 🩹 Drain cleanly and recover on restart
 
-Coordinated shutdown drains scheduled execution and synchronizes storage. Keep
-Engine and the async runtime alive while services finish:
+Coordinated shutdown drains queued execution and synchronizes storage. Keep
+Engine and the Tokio runtime alive while services finish. `wait` reports what
+triggered shutdown; `terminate` reports how the services stopped:
 
 ```rust
-let _trigger = shutdown.wait().await?;
-// Stop accepting new requests.
+let trigger = shutdown.wait().await;
+// Stop any host ingress not registered with the manager.
 let reason = shutdown.terminate().await;
+// Handle the trigger (or signal-listener error) and the shutdown outcome.
 ```
 
 On restart, Engine validates stored state and, when needed, restores a retained
 snapshot and replays history before accepting new work. Recovery depends on retained
 state; it doesn't guarantee complete queryable crash-tail history, and execution
 completion alone isn't a disk-sync guarantee.
-[Recovery →](engine/README.md#startup-and-recovery) · [Durability →](ledger/README.md#append-and-read-paths)
+[Shutdown →](engine/README.md#shutdown) · [Recovery →](engine/README.md#startup-and-recovery) · [Durability →](ledger/README.md#append-and-read-paths)
 
 ## 🔬 The runtime underneath
 

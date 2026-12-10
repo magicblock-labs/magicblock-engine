@@ -27,14 +27,19 @@ replication consumer.
 
 Publication, indexed visibility, and durability are separate boundaries. Asynchronous
 indexing means live state can reflect an execution before historical queries find
-it. Ordinary blocks and checksum checkpoints use buffered publication rather than
-forced disk synchronization.
+it. Ordinary blocks and checksum checkpoints publish buffered bytes without
+forcing disk synchronization. `LedgerHandle::subscribe_positions` provides the
+latest published `(superblock, byte offset)`, not a queue of per-block events.
+Replication sends all bytes since its previous offset, even if the subscription
+coalesces intermediate positions.
 
-Explicit synchronization drains earlier writes and indexing work. Coordinated
-shutdown is the supported complete-history boundary: a crash can leave published
-data without indexes, and startup doesn't automatically rebuild crash-tail indexes.
-Account-state recovery therefore doesn't imply complete queryable history.
-Terminal synchronization closes services and can't serve as an ordinary flush.
+An explicit sync drains earlier writes and fences the index without stopping the
+appender. At shutdown, the ledger queues stop requests even if callers still hold
+handles. The appender syncs and fences the index before exiting and closing the
+cursor stream. Stream closure alone does not report success; check the service's
+join outcome. A crash can leave published data without indexes, and startup
+doesn't automatically rebuild crash-tail indexes. Account-state recovery therefore
+doesn't imply complete queryable history.
 
 Account-history indexes use compact public-key prefixes. Collisions can share
 results; a prefix match isn't proof of full-key identity.

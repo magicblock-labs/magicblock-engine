@@ -47,6 +47,7 @@ impl TransactionSimulator {
         // Mirror the executor: simulated MagicRoot calls authorize against the
         // same authority published on this simulator thread.
         AUTHORITY.set(self.state.authority());
+        // The sequencer has joined on a coordinated stop; queued simulations can be dropped.
         while let Some(message) = tokio::select! {
             biased;
             _ = shutdown.signalled() => None,

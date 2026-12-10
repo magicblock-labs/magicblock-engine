@@ -133,7 +133,8 @@ pub enum ShutdownTrigger {
     ServiceExited(Service),
 }
 
-/// Owns service lifetimes and joins each tier before signalling the next.
+/// Owns service join handles. Explicit termination joins each tier before
+/// signalling the next; dropping the manager only requests an abort.
 pub struct ShutdownManager {
     tiers: [Services; Tier::ORDER.len()],
     abort: CancellationToken,
@@ -195,7 +196,8 @@ impl Default for ShutdownManager {
 }
 
 impl ShutdownManager {
-    /// Waits for a stop trigger without consuming any service join result.
+    /// Waits for SIGTERM, Ctrl-C, or an early service exit. This does not stop any
+    /// services or consume their join results; call [`Self::terminate`] to do so.
     pub async fn wait(&mut self) -> io::Result<ShutdownTrigger> {
         tokio::select! {
             result = graceful_shutdown() => result.map(|()| ShutdownTrigger::Signal),
@@ -252,7 +254,8 @@ impl ShutdownManager {
         }
     }
 
-    /// Requests shutdown and waits for actual completion in tier order.
+    /// Stops and joins services in tier order. A failure is recorded, not a reason
+    /// to skip later tiers. There is no join deadline.
     pub async fn terminate(&mut self) -> ShutdownReason {
         let start = Instant::now();
         // Once shutdown starts, service outcomes come from their joins.
@@ -321,7 +324,7 @@ pub struct ShutdownHandle {
 /// What a service can assume when it is signalled to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownSignal {
-    /// The manager reached this tier after joining all earlier tiers.
+    /// The manager joined all earlier tiers. Those services may have failed.
     Graceful,
     /// The manager was dropped without waiting for ordered completion.
     Abort,
@@ -333,7 +336,7 @@ pub enum ShutdownReason {
     /// Service ended without returning a reason.
     #[default]
     Unexpected,
-    /// Service stopped after being signalled.
+    /// Service finished successfully without requesting a restart.
     Signalled,
     /// Service stopped because of an error.
     Error(Box<dyn Error + Send + Sync + 'static>),

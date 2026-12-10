@@ -13,11 +13,11 @@ execution verifies signatures. The [processor](../processor/README.md) schedules
 account dependencies and runs SVM workers. [Keeper](../keeper/README.md) coordinates
 account writeback, history, caches, and notifications.
 
-The sequencer produces local blocks on an internal timer. Followers submit
-upstream block boundaries through the same queue as transactions.
-The processor drains preceding work at each boundary before advancing its Clock
-and blockhash. Pacing, snapshots, and replay therefore share the execution order
-rather than sampling state independently.
+`Engine::new` gives the sequencer a local block timer. `Engine::new_external`
+starts without a timer: followers submit upstream block boundaries through the
+same FIFO as transactions. The sequencer drains preceding execution before
+advancing the Clock and blockhash. A local tick closes the work already admitted
+to execution; requests still in the FIFO can fall into the next block.
 
 ## Submitting transactions
 
@@ -38,8 +38,9 @@ Submitted work is independent of its waiter: cancellation doesn't cancel
 execution, and Engine imposes no execution deadline. A lost reply or infrastructure
 failure isn't evidence of rollback. The host must stop on execution infrastructure
 failure rather than continue with an unknown outcome, keeping the runtime alive
-through coordinated shutdown. Replication verification is specific to the receiving
-Engine; verified inputs aren't transferable proof of authorization for another instance.
+through coordinated shutdown. Use the receiving Engine's verifier for replication:
+it checks private transactions against that Engine's configured authority before
+their signatures are trusted by the submission path.
 
 ## Account replacement
 
@@ -83,7 +84,9 @@ replacement and follow-up account changes.
 [Keeper](../keeper/README.md#startup-and-recovery) opens and validates the stores,
 restoring a retained snapshot when needed. Engine replays the remaining history
 before live execution, without duplicating ledger entries or live notifications.
-State mismatches refuse startup; recovery depends on valid retained snapshots and history.
+State mismatches refuse startup; recovery depends on valid retained snapshots and
+history. If the recovered ledger ends partway through a block, the live sequencer
+rebuilds that block's hash state from the stored transaction signatures.
 
 Full superblocks pair account snapshots with history boundaries. Optional checksum
 checkpoints check persisted state between snapshots without snapshotting or forcing
@@ -92,16 +95,25 @@ take precedence when both are due. Followers consume upstream boundaries.
 
 ## Shutdown
 
-The host waits for an OS signal or early service exit with `ShutdownManager::wait`,
-then calls `terminate` while Engine and the async runtime remain alive. The manager
-signals each tier only after joining the preceding tier. Shutdown has no tier deadline.
+The host calls `ShutdownManager::terminate` while Engine and the Tokio runtime
+remain alive. `wait` is optional: it tells the host that an OS signal or early
+service exit occurred, not how shutdown finished. Stop any ingress outside the
+manager and release any execution barriers held by the host before waiting for
+termination. There is no tier deadline; dropping the manager requests an abort
+instead of waiting for the ordered stop.
 
-Replication intake stops before the sequencer closes and drains its queue. Leaders
-publish one final block. When execution workers have exited, Keeper syncs storage
-and saves follower volatile state. The appender fences the index before closing
-its cursor stream. The replication dispatcher is joined last, after its streams
-finish. The outcome comes from the services' join results.
+Ingress, including the replication client, joins before the sequencer closes its
+queue. The sequencer disables the timer, drains queued execution, and closes one
+final block on a successful locally paced stop. Followers do not manufacture a
+block. The simulator may discard queued simulations: they have no committed state
+to flush.
 
-The orchestration path is in [startup and replay](src/lib.rs), with ingress in
-[transaction verification](src/transaction.rs), imports in [accessors](src/accessor.rs),
-and boundaries in the [sequencer](../processor/src/sequencer/mod.rs).
+Keeper syncs after execution workers join and saves volatile accounts for follower
+restart. The ledger stops next, with the indexer still available for the appender's
+final fence. The [replication dispatcher](../replicator/README.md#shutdown) joins
+last so established streams can send through the final published cursor. The
+manager derives the shutdown outcome from the services' join results.
+
+See [startup](src/lib.rs), [local replay](src/replay.rs),
+[transaction verification](src/transaction.rs), and the
+[sequencer](../processor/src/sequencer/mod.rs).

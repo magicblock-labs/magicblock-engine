@@ -62,9 +62,11 @@ disk synchronization. Followers preserve authenticated upstream signatures on bo
 boundary types; mismatches stop processing. Callers must quiesce writes for either
 operation and uphold borrowed-reader safety requirements.
 
-Ordinary synchronization makes preceding work durable while services remain
-available. Terminal synchronization is reserved for coordinated shutdown and
-irreversibly closes storage services and waits for the outstanding snapshot export.
+`Keeper::sync` makes queued ledger work durable before flushing persisted accounts.
+It does not save volatile accounts or close services. During coordinated shutdown,
+the storage service runs after execution stops, saves follower volatile accounts,
+and waits for any outstanding snapshot export. The [ledger](../ledger/README.md)
+owns its workers' stop requests in the following tier.
 
 ## Epochs and Clock
 

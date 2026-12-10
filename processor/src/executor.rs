@@ -85,7 +85,8 @@ impl ExecutorHandle {
     }
 }
 
-/// Wakes the sequencer if a worker exits before reporting a completion.
+/// Reports a failed or panicking executor to the sequencer. Other executors keep
+/// the shared event channel open, so channel closure cannot signal a lost completion.
 struct ExecutorFailure {
     id: ExecutorId,
     events: Sender<ExecutorEvent>,
