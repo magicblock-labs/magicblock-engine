@@ -15,6 +15,7 @@ use fjall::Keyspace;
 use nucleus::{
     Slot,
     ledger::{BlockstorePosition, Signed, SuperblockSeal},
+    metrics::EventTimer,
     shutdown::{Service, ShutdownManager, ShutdownReason},
 };
 use parking_lot::RwLock;
@@ -196,6 +197,7 @@ impl Ledger {
 
     /// Opens ledger metadata and retained superblocks without starting services.
     fn new(directory: PathBuf, size_limit: u64) -> Result<Self> {
+        let mut timer = EventTimer::new("ledger open");
         fs::create_dir_all(&directory)?;
         let meta = directory.join(LEDGER_META);
         // SAFETY: `LedgerMeta` and its nested headers have stable C layouts,
@@ -207,7 +209,11 @@ impl Ledger {
             .superblocks()
             .map(|id| Superblock::open_meta(&directory, id))
             .collect::<Result<Vec<_>>>()?;
+        timer.record("metadata opened");
+
         let index = Index::new(&directory)?;
+        timer.record("index opened");
+
         let mut superblocks = BTreeMap::new();
         for mut segment in retained {
             let id = segment.id;
@@ -218,6 +224,7 @@ impl Ledger {
             }
             superblocks.insert(id, Superblock::open(segment, &index)?);
         }
+        timer.record("superblocks opened");
         info!(?directory, superblocks = superblocks.len(), "opened ledger");
         Ok(Self {
             meta,

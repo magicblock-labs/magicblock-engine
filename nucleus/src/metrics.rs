@@ -38,7 +38,7 @@ impl EventTimer {
 impl Drop for EventTimer {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
-        info!(?elapsed, "{} is complete", self.sequence);
+        info!(?elapsed, "{}: total", self.sequence);
     }
 }
 

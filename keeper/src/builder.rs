@@ -19,6 +19,7 @@ use nucleus::{
     Slot,
     config::{AccountsDBParams, Authority, BlockstoreParams, LedgerParams},
     ledger::{ACCOUNTSDB_SNAPSHOT_FILE, Block},
+    metrics::EventTimer,
     shutdown::ShutdownManager,
 };
 use serde::de::DeserializeOwned;
@@ -286,6 +287,7 @@ impl KeeperBuilder {
     fn accountsdb(&self, ledger: &LedgerHandle) -> Result<AccountsDB> {
         let mut backup = None;
         loop {
+            let mut timer = EventTimer::new("accountsdb startup attempt");
             let mut accountsdb = AccountsDB::new(&self.accountsdb.directory)?;
             // An export can flush its marker before the ledger seals. Only
             // the ledger's seal makes that superblock authoritative.
@@ -295,7 +297,9 @@ impl KeeperBuilder {
             let count_lagging = accountsdb.transactions() < ledger.transactions();
             match accountsdb.validate() {
                 Ok(()) if restored || (superblock == expected && !count_lagging) => {
+                    timer.record("opened and validated");
                     let reclaimed = accountsdb.compact()?;
+                    timer.record("compacted");
                     info!(
                         superblock,
                         expected, count_lagging, reclaimed, "accountsdb validation succeeded"
