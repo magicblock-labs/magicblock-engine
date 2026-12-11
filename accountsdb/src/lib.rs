@@ -295,7 +295,7 @@ impl<'a> AccountLoader<'a> {
     ///
     /// The SVM retains these views through transaction commit. Ordinary readers
     /// must use [`Self::read`] instead. Both paths reuse the same cached index
-    /// transaction and give volatile accounts precedence over persisted ones.
+    /// transaction and check persisted storage before volatile storage.
     ///
     /// # Safety
     /// The database must outlive borrowed results. Retain a guarded loader until
@@ -304,20 +304,21 @@ impl<'a> AccountLoader<'a> {
     /// storage reuse must also be excluded while borrowed results are used.
     /// Mutating borrowed results additionally requires exclusive account access.
     pub unsafe fn load(&self, pubkey: &Pubkey) -> Result<Option<AccountSharedData>> {
-        if let Some(account) = self.db.volatile.load(pubkey) {
-            Read::Volatile.record();
-            return Ok(Some(account.into()));
+        if let Some(account) = self.persisted(pubkey)? {
+            return Ok(Some(account));
         }
-        self.persisted(pubkey)
+        let account = self.db.volatile.load(pubkey);
+        Read::record_volatile_or_miss(account.is_some());
+        Ok(account.map(Into::into))
     }
 
-    /// Resolves a persisted view using this scope's cached index transaction.
+    /// Uses this loader's cached index transaction and records persisted hits.
     /// Borrowed results must remain within the same boundary as `load` results.
     fn persisted(&self, pubkey: &Pubkey) -> Result<Option<AccountSharedData>> {
-        let txn = &mut self.txn.borrow_mut();
-        let account = self.db.persisted.load(txn, pubkey)?;
-        let outcome = if account.is_some() { Read::Persistent } else { Read::Miss };
-        outcome.record();
+        let account = self.db.persisted.load(&mut self.txn.borrow_mut(), pubkey)?;
+        if account.is_some() {
+            Read::Persistent.record();
+        }
         Ok(account.map(Into::into))
     }
 
@@ -340,13 +341,14 @@ impl<'a> AccountLoader<'a> {
     /// Uses the same backend precedence and cached index snapshot as [`Self::read`];
     /// persisted reads retry if a concurrent publish changes the image.
     pub fn lifecycle(&self, pubkey: &Pubkey) -> Result<Option<(AccountMode, Slot)>> {
-        if let Some(lifecycle) = self.db.volatile.lifecycle(pubkey) {
-            Read::Volatile.record();
+        if let Some(account) = self.persisted(pubkey)? {
+            let lifecycle =
+                AccountSeqLock::new(account).read(|account| (account.mode(), account.slot()));
             return Ok(Some(lifecycle));
         }
-        Ok(self.persisted(pubkey)?.map(|account| {
-            AccountSeqLock::new(account).read(|account| (account.mode(), account.slot()))
-        }))
+        let lifecycle = self.db.volatile.lifecycle(pubkey);
+        Read::record_volatile_or_miss(lifecycle.is_some());
+        Ok(lifecycle)
     }
 
     /// Returns whether an account exists in either backend.

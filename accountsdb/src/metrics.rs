@@ -85,7 +85,7 @@ pub(crate) fn init(db: &AccountsDB) {
     METRICS.get_or_init(|| Metrics::new(db.persisted.storage.stats()));
 }
 
-/// Final account read outcome after storage fallback.
+/// Final outcome of an account read.
 pub(crate) enum Read {
     /// Found in volatile storage.
     Volatile,
@@ -96,6 +96,12 @@ pub(crate) enum Read {
 }
 
 impl Read {
+    /// Records a volatile hit or a miss across both stores.
+    pub(crate) fn record_volatile_or_miss(found: bool) {
+        let outcome = if found { Self::Volatile } else { Self::Miss };
+        outcome.record();
+    }
+
     /// Records one resolved account read, not individual backend probes.
     pub(crate) fn record(self) {
         metric::with_metrics(&METRICS, |m| {
