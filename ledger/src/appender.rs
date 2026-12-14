@@ -97,7 +97,10 @@ impl LedgerAppender {
             let result = match event {
                 Event::Transaction(transaction) => appender.write_transaction(transaction),
                 Event::Execution { execution, accounts } => {
-                    appender.write_execution(execution, accounts)
+                    appender.write_execution(&execution, accounts)
+                }
+                Event::SharedExecution { execution, accounts } => {
+                    appender.write_execution(&execution, accounts)
                 }
                 Event::Block(block) => appender.write_block(block),
                 Event::Superblock { seal, response } => acknowledge(appender.seal(seal), response),
@@ -166,14 +169,14 @@ impl LedgerAppender {
     }
 
     /// Writes execution details and queues their authoritative spans for indexing.
-    fn write_execution(&mut self, execution: Execution, accounts: AccountIndex) -> Result<()> {
+    fn write_execution(&mut self, execution: &Execution, accounts: AccountIndex) -> Result<()> {
         let signature: Signature = execution.header.signature;
         let Some(blockstore) = self.pending.remove(&signature) else {
             warn!(%signature, "ledger execution arrived without a pending transaction; skipping");
             return Ok(());
         };
         metrics::pending_transactions(self.pending.len());
-        let execution_span = self.writer.write_execution(&execution)?;
+        let execution_span = self.writer.write_execution(execution)?;
         let span = TxSpan {
             blockstore,
             execution: execution_span,

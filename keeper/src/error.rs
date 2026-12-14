@@ -9,6 +9,8 @@ use ledger::{LedgerError, LedgerRequestError, request::ReadRequest, schema::Even
 use nucleus::shutdown::Service;
 use solana_pubkey::Pubkey;
 
+use crate::feed;
+
 /// Errors produced while initializing, finalizing, or serving keeper state.
 #[derive(Debug, thiserror::Error, From)]
 pub enum KeeperError {
@@ -36,6 +38,9 @@ pub enum KeeperError {
     /// A process-lifetime unicast stream was already registered.
     #[error("subscription already registered: {0}")]
     SubscriptionRegistered(&'static str),
+    /// Opening, configuring, or reading the feed failed.
+    #[error("{0}")]
+    Feed(#[source] feed::Error),
     /// A sysvar required by persisted non-genesis state is missing.
     #[error("missing required sysvar: {0}")]
     MissingSysvar(Pubkey),

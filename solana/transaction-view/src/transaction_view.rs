@@ -13,6 +13,7 @@ use {
         instruction::SVMInstruction, message_address_table_lookup::SVMMessageAddressTableLookup,
         svm_message::SVMStaticMessage,
     },
+    std::sync::Arc,
 };
 
 // alias for convenience
@@ -32,6 +33,15 @@ pub type SanitizedTransactionView<D> = TransactionView<true, D>;
 pub struct TransactionView<const SANITIZED: bool, D: TransactionData> {
     data: D,
     frame: TransactionFrame,
+}
+
+impl<const SANITIZED: bool> Clone for TransactionView<SANITIZED, Arc<Vec<u8>>> {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            frame: self.frame.clone(),
+        }
+    }
 }
 
 impl<D: TransactionData> TransactionView<false, D> {

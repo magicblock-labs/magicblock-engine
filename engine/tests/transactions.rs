@@ -3,12 +3,15 @@
 //! receipts, signature observers, duplicate admission, and client wire formats.
 #![cfg(test)]
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use agave_transaction_view::MAX_STANDARD_TRANSACTION_SIZE;
-use engine::testkit::TestEngine;
+use engine::{
+    feed::{AccountSelector, Interest, Memcmp, TransactionCandidates, TransactionInterest, Update},
+    testkit::TestEngine,
+};
 use keeper::testkit::{
-    WireVersion, decode_v42, load_v42_data, load_v42_lamports, sign_versioned_instructions,
+    V42_ID, WireVersion, decode_v42, load_v42_data, load_v42_lamports, sign_versioned_instructions,
     signed_view, store_v42, v42_padded_value, v42_sum,
 };
 use nucleus::KB;
@@ -140,16 +143,69 @@ async fn simulate_does_not_commit_execute_does() {
     te.close().await;
 }
 
-// A real processed transaction retains its execution artifacts through keeper's
-// projection and the ledger's compressed append→index→reader round-trip.
+/// Proves live and retained metadata agree, and overlapping sparse selectors
+/// receive each exact image before the slot marker even when drained late.
 #[tokio::test(flavor = "multi_thread")]
 async fn processed_transaction_details_roundtrip() {
-    let te = TestEngine::new().await;
+    let mut te = TestEngine::new().await;
     let slot = te.blocks().current_slot();
+    let output = store_v42(&te, 0, AccountMode::Delegated);
+    let other = store_v42(&te, 0, AccountMode::Delegated);
+    let (selected_signature, selected) = signed_view(&te, None, E::lit(-2).compose(other, &[]));
+    let mut feed = te.open_feed().unwrap();
+    let generation = feed
+        .replace_interest(Interest {
+            accounts: vec![
+                AccountSelector {
+                    id: 1,
+                    accounts: vec![output, output],
+                    owners: vec![V42_ID],
+                    data_size: Some(8),
+                    memcmp: vec![Memcmp { offset: 1, bytes: vec![0] }],
+                },
+                AccountSelector {
+                    id: 2,
+                    accounts: vec![],
+                    owners: vec![V42_ID],
+                    data_size: Some(8),
+                    memcmp: vec![Memcmp { offset: 7, bytes: vec![0] }],
+                },
+                AccountSelector {
+                    id: 3,
+                    accounts: vec![output],
+                    owners: vec![],
+                    data_size: None,
+                    memcmp: vec![Memcmp {
+                        offset: usize::MAX,
+                        bytes: vec![0],
+                    }],
+                },
+            ],
+            transactions: TransactionInterest {
+                succeeded: TransactionCandidates::Any {
+                    signatures: vec![selected_signature],
+                    accounts: vec![output],
+                },
+                failed: TransactionCandidates::None,
+            },
+            slots: true,
+        })
+        .unwrap();
     let mut expected = Vec::new();
 
+    // Negative images don't match the owner selector. Of these two successful
+    // transactions, only the explicitly subscribed signature enters the feed.
+    let (miss_signature, miss) = signed_view(&te, None, E::lit(-1).compose(other, &[]));
+    te.execute(miss).await.unwrap();
+    te.execute(selected).await.unwrap();
+    assert!(matches!(
+        feed.recv().await.unwrap().unwrap().update,
+        Update::Transaction { execution, .. }
+            if execution.header.signature == selected_signature
+    ));
+
+    let mut logs = te.transactions().subscribe_logs(output).await;
     for value in [7, 42, 99] {
-        let output = store_v42(&te, 0, AccountMode::Magic);
         let ix = E::lit(value).cpi().compose(output, &[]);
         let (signature, transaction) = signed_view(&te, None, ix.clone());
         let bytes = transaction.inner_data().as_ref().clone();
@@ -158,9 +214,39 @@ async fn processed_transaction_details_roundtrip() {
         expected.push((signature, bytes, value));
     }
 
+    te.advance(1).await;
     te.sync().await;
+    assert!(te.transactions().get(miss_signature).await.unwrap().is_some());
 
     for (signature, bytes, value) in expected {
+        let event = feed.recv().await.unwrap().unwrap();
+        assert_eq!(event.generation, generation);
+        let Update::Transaction { view, execution } = event.update else {
+            panic!("expected the public transaction before its account write");
+        };
+        assert_eq!(view.data(), bytes.as_slice());
+        let observed =
+            logs.try_recv().expect("the keyed log observer also received the transaction");
+        assert!(Arc::ptr_eq(
+            view.inner_data(),
+            observed.transaction.inner_data()
+        ));
+        assert_eq!(execution.header.signature, signature);
+        assert_eq!(execution.header.slot, slot);
+        assert!(execution.header.result.is_ok());
+        let Update::Account {
+            slot: write_slot,
+            pubkey,
+            image,
+            selector_ids,
+        } = feed.recv().await.unwrap().unwrap().update
+        else {
+            panic!("expected one account event for both selectors");
+        };
+        assert_eq!(write_slot, slot);
+        assert_eq!(pubkey, output);
+        assert_eq!(decode_v42(&image), value);
+        assert_eq!(selector_ids.as_slice(), &[1, 2]);
         let response = te
             .transactions()
             .get(signature)
@@ -173,6 +259,10 @@ async fn processed_transaction_details_roundtrip() {
         assert!(response.execution.header.result.is_ok());
 
         let details = response.execution.details.expect("execution details retained");
+        assert_eq!(
+            details.compute_units,
+            execution.details.as_ref().unwrap().compute_units
+        );
         assert_eq!(
             details.fee, 0,
             "the engine does not charge transaction fees"
@@ -199,6 +289,10 @@ async fn processed_transaction_details_roundtrip() {
         assert_eq!(returned.data.as_slice(), &value.to_le_bytes());
     }
 
+    assert!(matches!(
+        feed.recv().await.unwrap().unwrap().update,
+        Update::SlotClosed(block) if block.slot == slot
+    ));
     te.close().await;
 }
 
@@ -206,8 +300,24 @@ async fn processed_transaction_details_roundtrip() {
 /// including late observers, without changing the output account.
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_execution_surfaces_error_result() {
-    let te = TestEngine::new().await;
+    let mut te = TestEngine::new().await;
     let output = store_v42(&te, 5, AccountMode::Magic);
+    let mut feed = te.open_feed().unwrap();
+    feed.replace_interest(Interest {
+        accounts: vec![AccountSelector {
+            id: 1,
+            accounts: vec![output],
+            owners: vec![],
+            data_size: None,
+            memcmp: vec![],
+        }],
+        transactions: TransactionInterest {
+            failed: TransactionCandidates::All,
+            ..Default::default()
+        },
+        slots: true,
+    })
+    .unwrap();
     // MIN - 1 overflows the program's checked_sub before any write.
     let ixs = [(E::lit(i64::MIN) - E::lit(1)).compose(output, &[])];
     let (signature, transaction) = signed_view(&te, None, ixs[0].clone());
@@ -229,12 +339,29 @@ async fn failed_execution_surfaces_error_result() {
         "failed execution commits no writes"
     );
 
+    te.execute(&[E::lit(1).compose(store_v42(&te, 0, AccountMode::Magic), &[])])
+        .await
+        .unwrap();
+    te.advance(1).await;
+    let Update::Transaction { execution, .. } = feed.recv().await.unwrap().unwrap().update else {
+        panic!("the failed transaction still reaches the feed");
+    };
+    assert_eq!(execution.header.result, Err(error));
+    assert!(
+        matches!(
+            feed.recv().await.unwrap().unwrap().update,
+            Update::SlotClosed(_)
+        ),
+        "failed execution must not publish an account image"
+    );
+
     te.close().await;
 }
 
 /// Proves scheduling acknowledges queueing before admission and repeated bytes
 /// execute once without consuming signature observers registered around resends.
 /// The same barrier also holds simulation until execution is allowed to resume.
+/// Later writes prove that stalling one WebSocket does not block other feeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn schedule_is_fire_and_forget() {
     let te = TestEngine::new().await;
@@ -296,5 +423,34 @@ async fn schedule_is_fire_and_forget() {
         "duplicates never repeat the increment"
     );
 
+    let mut feed = te.open_feed().unwrap();
+    feed.replace_interest(Interest {
+        accounts: vec![AccountSelector {
+            id: 1,
+            accounts: vec![output],
+            owners: vec![],
+            data_size: None,
+            memcmp: vec![],
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut stalled = te.accounts().subscribe(output).await;
+    for value in 8..80 {
+        te.execute(&[E::lit(value).compose(output, &[])]).await.unwrap();
+        let websocket = updates.recv().await.unwrap();
+        assert_eq!(decode_v42(&websocket), value);
+        let Update::Account { image, .. } = feed.recv().await.unwrap().unwrap().update else {
+            panic!("expected an account update while another receiver is stalled");
+        };
+        assert_eq!(decode_v42(&image), value);
+        assert!(Arc::ptr_eq(&websocket.data_clone(), &image.data_clone()));
+    }
+    // More writes than the stalled receiver's queue capacity did not gap either
+    // healthy stream. The stalled receiver gets its buffered prefix and closes.
+    for value in 8..72 {
+        assert_eq!(decode_v42(&stalled.recv().await.unwrap()), value);
+    }
+    assert!(stalled.recv().await.is_none());
     te.close().await;
 }

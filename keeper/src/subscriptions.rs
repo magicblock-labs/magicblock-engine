@@ -1,6 +1,7 @@
 //! Live read-side notification channels.
 
 use std::{
+    cell::LazyCell,
     hash::Hash,
     path::PathBuf,
     sync::{
@@ -15,12 +16,13 @@ use ahash::RandomState;
 use derive_more::Deref;
 use ledger::{request::TransactionStatus, schema::Block};
 use nucleus::{
+    Slot,
     shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
     tls::EncodedMessage,
 };
 use scc::HashMap;
 use smallvec::SmallVec;
-use solana_account::{AccountSharedData, ReadableAccount};
+use solana_account::{AccountSharedData, CoWAccount, ReadableAccount};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::{
@@ -29,8 +31,9 @@ use tokio::{
 };
 
 use crate::{
-    FullTransaction,
+    ExecutionRecord, FullTransaction,
     error::{KeeperError, Result},
+    feed::{FeedRegistry, Publisher},
     metrics::{self, Operation},
 };
 
@@ -111,6 +114,7 @@ pub(crate) enum Subscription {
     Snapshots,
     Services,
     Evictions,
+    Feed,
 }
 
 impl Subscription {
@@ -126,12 +130,14 @@ impl Subscription {
             Self::Snapshots => "snapshots",
             Self::Services => "services",
             Self::Evictions => "evictions",
+            Self::Feed => "live",
         }
     }
 }
 
 /// Live notification channels owned by keeper.
 pub(crate) struct Subscriptions {
+    pub(crate) feed: Arc<FeedRegistry>,
     /// Account updates keyed by account pubkey.
     pub(crate) accounts: Multicast<Pubkey, AccountSharedData>,
     /// Program account updates keyed by owner pubkey.
@@ -156,6 +162,7 @@ impl Subscriptions {
     /// Builds subscription channels and starts cleanup for idle keyed entries.
     pub(crate) fn new(shutdown: &mut ShutdownManager) -> Arc<Self> {
         let subscriptions = Arc::new(Self {
+            feed: Arc::default(),
             accounts: Multicast::new(64, Subscription::Accounts),
             programs: Multicast::new(64, Subscription::Programs),
             signatures: Default::default(),
@@ -173,22 +180,61 @@ impl Subscriptions {
         subscriptions
     }
 
-    /// Fans out committed dirty account images to account and owner subscribers.
-    pub(crate) fn send_accounts(&self, updates: &[AccountEntry]) {
-        let accounts = !self.accounts.is_empty();
-        let programs = !self.programs.is_empty();
-        if !accounts && !programs {
-            return;
+    /// Captures observers that may need the full execution. Matching log keys
+    /// happens later, so a class-level hit alone doesn't copy accounts.
+    pub(crate) fn transaction_observers(
+        &self,
+        execution: &ExecutionRecord,
+        succeeded: bool,
+    ) -> TransactionObservers<'_> {
+        let notify_logs = execution.result.is_ok() && !self.logs.is_empty();
+        let notify_failures = !succeeded && !self.failures.is_empty();
+        TransactionObservers {
+            logs: notify_logs.then_some(&self.logs),
+            failures: notify_failures.then_some(&self.failures),
+            processed: self.transactions.sender(),
         }
-        for (key, account) in updates {
-            if !account.dirty() {
-                continue;
+    }
+
+    /// Shares one snapshot across the live feed and keyed observers without
+    /// tying their delivery or backpressure together.
+    pub(crate) fn publish_accounts(
+        &self,
+        dirty: &mut [&mut AccountEntry],
+        slot: Slot,
+        publisher: Option<&Publisher>,
+        retain_accounts: bool,
+    ) {
+        let notify_accounts = !self.accounts.is_empty();
+        let notify_programs = !self.programs.is_empty();
+        let publisher = publisher.filter(|publisher| publisher.wants_accounts());
+        match (notify_accounts || notify_programs, publisher) {
+            (false, None) => return,
+            (false, Some(publisher)) if !retain_accounts => {
+                // No other delivery path needs the snapshot.
+                for (key, account) in dirty.iter() {
+                    publisher.publish_account(slot, *key, account, || account.clone());
+                }
+                return;
             }
-            if accounts {
-                self.accounts.send(key, account);
+            _ => {}
+        }
+        for (key, account) in dirty {
+            let mut shared = None;
+            let mut snapshot = || shared.get_or_insert_with(|| account.clone()).clone();
+            if let Some(publisher) = publisher {
+                publisher.publish_account(slot, *key, account, &mut snapshot);
             }
-            if programs {
-                self.programs.send_with(account.owner(), || (*key, account.clone()));
+            if notify_accounts {
+                self.accounts.send_with(key, &mut snapshot);
+            }
+            if notify_programs {
+                self.programs.send_with(account.owner(), || (*key, snapshot()));
+            }
+            // A legacy full-transaction observer needs this image too. Keep
+            // the snapshot we already took rather than copying it in fanout.
+            if retain_accounts && let Some(image) = shared {
+                *account = image;
             }
         }
     }
@@ -202,6 +248,50 @@ impl Subscriptions {
         self.failures.cleanup().await;
         self.blocks.cleanup().await;
         self.snapshots.cleanup().await;
+    }
+}
+
+/// Observers of the full SVM result, unlike the metadata-only transaction feed.
+pub(crate) struct TransactionObservers<'a> {
+    logs: Option<&'a Multicast<Pubkey, Arc<FullTransaction>>>,
+    failures: Option<&'a Multicast<(), Arc<FullTransaction>>>,
+    processed: Option<&'a mpsc::UnboundedSender<Arc<FullTransaction>>>,
+}
+
+impl TransactionObservers<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.logs.is_none() && self.failures.is_none() && self.processed.is_none()
+    }
+
+    pub(crate) fn publish(self, mut txn: FullTransaction) {
+        // Keep only the routing keys before the lazy payload takes ownership
+        // of the transaction. Cloning the view would also copy its parsed frame.
+        let logs = self.logs.map(|logs| {
+            let keys = SmallVec::<[Pubkey; 8]>::from_slice(txn.transaction.static_account_keys());
+            (logs, keys)
+        });
+        let payload = LazyCell::new(|| {
+            // Queued accounts must outlive the executor's borrowed views.
+            if let Ok(execution) = &mut txn.execution.result {
+                for (_, account) in &mut execution.loaded_transaction.accounts {
+                    if matches!(account.cow(), CoWAccount::Borrowed(_)) {
+                        *account = account.clone();
+                    }
+                }
+            }
+            Arc::new(txn)
+        });
+        if let Some((logs, keys)) = logs {
+            for key in keys {
+                logs.send_with(&key, || Arc::clone(&payload));
+            }
+        }
+        if let Some(failures) = self.failures {
+            failures.send_with(&(), || Arc::clone(&payload));
+        }
+        if let Some(processed) = self.processed {
+            let _ = processed.send(Arc::clone(&payload));
+        }
     }
 }
 
@@ -290,20 +380,18 @@ impl<K: Eq + Hash, V> Multicast<K, V> {
     }
 
     /// Prepares each delivery under the key's fanout lock, preserving ordering
-    /// without a separate presence lookup. Empty streams never call `prepare`.
+    /// without a separate presence lookup. Only receivers with space prepare an update.
     pub(crate) fn send_with(&self, key: &K, mut prepare: impl FnMut() -> V) {
-        self.retain(key, |sender| {
-            if sender.is_closed() {
-                return false;
+        self.retain(key, |sender| match sender.try_reserve() {
+            Ok(slot) => {
+                slot.send(prepare());
+                true
             }
-            match sender.try_send(prepare()) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) => {
-                    metrics::slow_consumer_disconnect(self.subscription);
-                    false
-                }
-                Err(TrySendError::Closed(_)) => false,
+            Err(TrySendError::Full(_)) => {
+                metrics::slow_consumer_disconnect(self.subscription);
+                false
             }
+            Err(TrySendError::Closed(_)) => false,
         });
     }
 }
@@ -373,5 +461,6 @@ async fn cleanup(subscriptions: Arc<Subscriptions>, shutdown: ShutdownHandle) ->
             }
         }
     }
+    subscriptions.feed.shutdown();
     ShutdownReason::Signalled
 }

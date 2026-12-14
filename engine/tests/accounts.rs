@@ -5,13 +5,18 @@
 
 use std::time::Duration;
 
-use engine::{Engine, EngineError, PostFinalize, testkit::TestEngine};
+use engine::{
+    Engine, EngineError, PostFinalize,
+    feed::{AccountSelector, Interest, TransactionInterest, Update},
+    testkit::TestEngine,
+};
 use keeper::testkit::{
     V42_ID, load_v42_data, load_v42_lamports, patterned_bytes, store_v42, v42_builder,
 };
 use magic_root_interface::MagicRootInstruction;
 use solana_account::{
-    AccountBuilder, AccountMode, AccountSharedData, ReadableAccount, testkit::delegated_account,
+    AccountBuilder, AccountMode, AccountSharedData, CoWAccount, ReadableAccount,
+    testkit::delegated_account,
 };
 use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
@@ -78,15 +83,26 @@ fn assert_invalid_lifecycle(error: EngineError) {
     assert!(errored, "unexpected replacement error: {error:?}");
 }
 
-// The full lifecycle. `materialize` patches every non-flag field, balances
-// lamport patches against the authority for a fresh account, and finalizes its
-// flags. Re-materialization overwrites the same key; `delete` closes it.
-// Mutations here keep the balance constant after initial materialization.
+/// Proves the full lifecycle, including exact live images for private writes
+/// and deletion without leaking the private transactions themselves.
 #[tokio::test(flavor = "multi_thread")]
 async fn account_crud_lifecycle() {
-    let te = TestEngine::new().await;
+    let mut te = TestEngine::new().await;
     let key = Pubkey::new_unique();
     let owner = Pubkey::new_unique();
+    let mut feed = te.open_feed().unwrap();
+    feed.replace_interest(Interest {
+        accounts: vec![AccountSelector {
+            id: 1,
+            accounts: [key].into_iter().chain((0..4).map(|_| Pubkey::new_unique())).collect(),
+            owners: vec![],
+            data_size: None,
+            memcmp: vec![],
+        }],
+        transactions: TransactionInterest::ALL,
+        slots: true,
+    })
+    .unwrap();
 
     let created = account(
         owner,
@@ -151,6 +167,27 @@ async fn account_crud_lifecycle() {
         .await
         .unwrap();
     assert_eq!(te.get_account(key2).expect("materialized").data(), &[3; 8]);
+
+    te.advance(1).await;
+    for expected in [Some(vec![1, 2, 3, 4, 5, 6, 7, 8]), Some(vec![5; 16]), None] {
+        let Update::Account { pubkey, image, .. } = feed.recv().await.unwrap().unwrap().update
+        else {
+            panic!("the feed must expose the write, not the private transaction");
+        };
+        assert_eq!(pubkey, key);
+        if let Some(data) = expected {
+            assert_eq!(image.data(), data);
+        } else {
+            assert!(image.is(AccountMode::Closed));
+        }
+    }
+    assert!(
+        matches!(
+            feed.recv().await.unwrap().unwrap().update,
+            Update::SlotClosed(_)
+        ),
+        "other materialized keys and private transaction views must not enter the feed"
+    );
 
     te.close().await;
 }
@@ -330,14 +367,47 @@ async fn account_program_cache_tracks_v42_lifecycle() {
         .expect("rolled-back deletion preserves the shared cache entry");
     assert_eq!(load_v42_data(&te, output), Some(7));
 
+    let mut feed = te.open_feed().unwrap();
+    feed.replace_interest(Interest {
+        accounts: vec![AccountSelector {
+            id: 1,
+            accounts: vec![program],
+            owners: vec![],
+            data_size: None,
+            memcmp: vec![],
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        te.accounts()
+            .loader()
+            .read(&program, |image| matches!(
+                image.cow(),
+                CoWAccount::Borrowed(_)
+            ))
+            .unwrap(),
+        Some(true),
+        "the deletion starts from a persisted view"
+    );
     te.account(program).await.unwrap().delete().await.unwrap();
     assert!(
         te.get_account(program).is_none(),
         "committed deletion removes the account"
     );
 
-    let invalid = AccountBuilder::from(seeded).mode(AccountMode::Magic).data(vec![0]);
+    let invalid = AccountBuilder::from(seeded.clone()).mode(AccountMode::Magic).data(vec![0]);
     te.accounts().store(&[(program, invalid.build())]).unwrap();
+    let Update::Account { image, pubkey, .. } = feed.recv().await.unwrap().unwrap().update else {
+        panic!("expected the committed closing image");
+    };
+    assert_eq!(pubkey, program);
+    assert!(image.is(AccountMode::Closed));
+    assert_eq!(
+        image.data(),
+        seeded.data(),
+        "closing image survives replacement in storage"
+    );
     assert_eq!(
         te.execute(&[invoke(9)]).await,
         Err(TransactionError::InstructionError(
