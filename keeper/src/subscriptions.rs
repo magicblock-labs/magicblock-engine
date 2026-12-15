@@ -110,7 +110,6 @@ pub(crate) enum Subscription {
     Logs,
     Blocks,
     Transactions,
-    Failures,
     Snapshots,
     Services,
     Evictions,
@@ -126,7 +125,6 @@ impl Subscription {
             Self::Logs => "logs",
             Self::Blocks => "blocks",
             Self::Transactions => "transactions",
-            Self::Failures => "failures",
             Self::Snapshots => "snapshots",
             Self::Services => "services",
             Self::Evictions => "evictions",
@@ -150,8 +148,6 @@ pub(crate) struct Subscriptions {
     pub(crate) blocks: Multicast<(), Block>,
     /// All committed transactions for the sole stream consumer.
     pub(crate) transactions: Unicast<Arc<FullTransaction>>,
-    /// Failed live transactions, shared independently with each diagnostic consumer.
-    pub(crate) failures: Multicast<(), Arc<FullTransaction>>,
     /// Accountsdb snapshot archive completions.
     pub(crate) snapshots: Multicast<(), PathBuf>,
     /// Encoded service messages for the sole stream consumer.
@@ -169,7 +165,6 @@ impl Subscriptions {
             logs: Multicast::new(8, Subscription::Logs),
             blocks: Multicast::new(32, Subscription::Blocks),
             transactions: Unicast::new(Subscription::Transactions),
-            failures: Multicast::new(32, Subscription::Failures),
             snapshots: Multicast::new(4, Subscription::Snapshots),
             services: Unicast::new(Subscription::Services),
         });
@@ -185,15 +180,11 @@ impl Subscriptions {
     pub(crate) fn transaction_observers(
         &self,
         execution: &ExecutionRecord,
-        succeeded: bool,
-    ) -> TransactionObservers<'_> {
-        let notify_logs = execution.result.is_ok() && !self.logs.is_empty();
-        let notify_failures = !succeeded && !self.failures.is_empty();
-        TransactionObservers {
-            logs: notify_logs.then_some(&self.logs),
-            failures: notify_failures.then_some(&self.failures),
-            processed: self.transactions.sender(),
-        }
+    ) -> Option<TransactionObservers<'_>> {
+        let notify_logs = !self.logs.is_empty() && execution.result.is_ok();
+        let logs = notify_logs.then_some(&self.logs);
+        let processed = self.transactions.sender();
+        (logs.is_some() || processed.is_some()).then_some(TransactionObservers { logs, processed })
     }
 
     /// Shares one snapshot across the live feed and keyed observers without
@@ -205,6 +196,9 @@ impl Subscriptions {
         publisher: Option<&Publisher>,
         retain_accounts: bool,
     ) {
+        if dirty.is_empty() {
+            return;
+        }
         let notify_accounts = !self.accounts.is_empty();
         let notify_programs = !self.programs.is_empty();
         let publisher = publisher.filter(|publisher| publisher.wants_accounts());
@@ -245,7 +239,6 @@ impl Subscriptions {
         self.programs.cleanup().await;
         self.signatures.cleanup().await;
         self.logs.cleanup().await;
-        self.failures.cleanup().await;
         self.blocks.cleanup().await;
         self.snapshots.cleanup().await;
     }
@@ -254,15 +247,10 @@ impl Subscriptions {
 /// Observers of the full SVM result, unlike the metadata-only transaction feed.
 pub(crate) struct TransactionObservers<'a> {
     logs: Option<&'a Multicast<Pubkey, Arc<FullTransaction>>>,
-    failures: Option<&'a Multicast<(), Arc<FullTransaction>>>,
     processed: Option<&'a mpsc::UnboundedSender<Arc<FullTransaction>>>,
 }
 
 impl TransactionObservers<'_> {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.logs.is_none() && self.failures.is_none() && self.processed.is_none()
-    }
-
     pub(crate) fn publish(self, mut txn: FullTransaction) {
         // Keep only the routing keys before the lazy payload takes ownership
         // of the transaction. Cloning the view would also copy its parsed frame.
@@ -285,9 +273,6 @@ impl TransactionObservers<'_> {
             for key in keys {
                 logs.send_with(&key, || Arc::clone(&payload));
             }
-        }
-        if let Some(failures) = self.failures {
-            failures.send_with(&(), || Arc::clone(&payload));
         }
         if let Some(processed) = self.processed {
             let _ = processed.send(Arc::clone(&payload));
