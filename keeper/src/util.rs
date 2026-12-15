@@ -3,13 +3,12 @@
 use ledger::{
     request::{ReadRequest, RequestPayload, TransactionStatus},
     schema::{
-        AccountIndex, Balances, CompiledInstruction, Cpis, Event, Execution, ExecutionDetails,
+        AccountIndex, Balances, CompiledInstruction, Cpis, Execution, ExecutionDetails,
         ExecutionHeader, Instruction, ReturnData,
     },
 };
 use nucleus::Slot;
 use solana_message::inner_instruction::{InnerInstruction, InnerInstructionsList};
-use solana_signature::Signature;
 use solana_svm::{
     transaction_balances::BalanceCollector,
     transaction_execution_result::ExecutedTransaction,
@@ -20,14 +19,14 @@ use solana_svm::{
 
 use crate::{FullTransaction, Keeper, Result};
 
-/// Ledger event and status-cache entry derived from one execution result.
+/// Ledger metadata and status-cache entry derived from one execution result.
 pub(crate) struct ExecutionCommit {
-    /// First transaction signature used for status notifications.
-    pub(crate) signature: Signature,
     /// Status stored in the signature cache and sent to subscribers.
     pub(crate) status: TransactionStatus,
-    /// Ledger event that pairs execution metadata with the appended transaction.
-    pub(crate) event: Event,
+    /// Execution metadata for the ledger.
+    pub(crate) execution: Execution,
+    /// Account prefixes derived from the parsed transaction.
+    pub(crate) accounts: AccountIndex,
 }
 
 /// Sends a typed read request to the ledger reader and waits for its response.
@@ -42,17 +41,17 @@ where
 }
 
 /// Builds the ledger and cache records for a completed transaction execution.
-/// Retains balances in the transaction only when live notifications need them.
+/// Move recorded balances into the ledger projection unless a full-result
+/// observer needs them.
 pub(crate) fn execution_commit(
     txn: &mut FullTransaction,
     retain_balances: bool,
 ) -> ExecutionCommit {
     let slot = txn.execution.slot;
-    let signature = txn.transaction.signatures()[0];
     let status = transaction_status(&txn.execution.result, slot);
 
     let header = ExecutionHeader {
-        signature,
+        signature: txn.transaction.signatures()[0],
         slot,
         result: status.result.clone(),
     };
@@ -65,12 +64,11 @@ pub(crate) fn execution_commit(
         execution_details(execution, balances)
     });
     let accounts = AccountIndex::new(txn.transaction.static_account_keys());
-    let event = Event::Execution {
+    ExecutionCommit {
+        status,
         execution: Execution { header, details },
         accounts,
-    };
-
-    ExecutionCommit { signature, status, event }
+    }
 }
 
 /// Projects an SVM result into the terminal status shared by live and replay commits.

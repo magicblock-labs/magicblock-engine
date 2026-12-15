@@ -176,7 +176,7 @@ impl TransactionExecutor {
             slot: self.svm.slot(),
         };
         if self.replay {
-            self.state.transactions().commit_replay(&txn, &execution)?;
+            self.state.transactions().commit_replay(&txn, execution)?;
         } else {
             let txn = FullTransaction {
                 transaction: txn.into_view(),

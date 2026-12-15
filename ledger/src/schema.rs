@@ -132,6 +132,13 @@ pub enum Event {
         /// Account prefixes derived from the already parsed transaction.
         accounts: AccountIndex,
     },
+    /// Same storage format as [`Self::Execution`], with metadata shared by a live observer.
+    SharedExecution {
+        /// Execution metadata shared with the live reader.
+        execution: Arc<Execution>,
+        /// Account prefixes derived from the already parsed transaction.
+        accounts: AccountIndex,
+    },
     /// Block boundary marker and block hash.
     Block(Signed<Block>),
     /// Seal the active superblock, adopt its transaction count, and rotate.

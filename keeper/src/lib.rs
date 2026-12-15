@@ -57,6 +57,7 @@ mod archive;
 pub mod builder;
 mod cache;
 pub mod error;
+pub mod feed;
 mod metrics;
 mod subscriptions;
 mod util;
@@ -90,6 +91,12 @@ pub struct Keeper {
 }
 
 impl Keeper {
+    /// Opens Aperture's sole Engine feed, initially idle and without backfill.
+    /// Use [`feed::Feed::replace_interest`] to start delivery.
+    pub fn open_feed(&self) -> Result<feed::Feed> {
+        self.subscriptions.feed.open()
+    }
+
     /// Returns the account operations namespace.
     pub fn accounts(&self) -> AccountsAccessor<'_> {
         AccountsAccessor { keeper: self }

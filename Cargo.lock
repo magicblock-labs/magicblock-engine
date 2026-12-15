@@ -2412,6 +2412,7 @@ name = "magicblock-keeper"
 version = "0.29.1"
 dependencies = [
  "agave-feature-set",
+ "agave-transaction-view",
  "ahash",
  "arc-swap",
  "derive_more",

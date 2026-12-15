@@ -9,7 +9,7 @@ use {
 pub(crate) const MAX_LEGACY_OR_V0_ACCOUNT_KEYS: u16 = u8::MAX as u16;
 
 /// Contains metadata about the static account keys in a transaction packet.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StaticAccountKeysFrame {
     /// The number of static accounts in the transaction.
     pub(crate) num_static_accounts: u8,

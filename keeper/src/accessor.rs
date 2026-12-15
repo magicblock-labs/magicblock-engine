@@ -1,7 +1,6 @@
 //! Namespaced keeper access APIs.
 
 use std::{
-    cell::LazyCell,
     ops::{Deref, RangeInclusive},
     path::PathBuf,
     sync::Arc,
@@ -24,10 +23,6 @@ use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar;
 use solana_signature::Signature;
-use solana_svm::{
-    transaction_execution_result::ExecutedTransaction,
-    transaction_processing_result::TransactionProcessingResult,
-};
 use solana_sysvar::{
     clock::Clock,
     slot_hashes::{SlotHashes, SysvarId},
@@ -153,16 +148,6 @@ impl<'a> TransactionsAccessor<'a> {
         self.keeper.subscriptions.transactions.subscribe()
     }
 
-    /// Subscribes to failed live transactions, including loading and execution failures.
-    /// Admission rejections, simulation, and replay do not publish here.
-    ///
-    /// Each receiver buffers 32 transactions without blocking execution. Overflow
-    /// disconnects that receiver; after draining, closure signals lost continuity.
-    /// Resubscription observes future failures only, with no replay of missed events.
-    pub async fn subscribe_failures(&self) -> Receiver<Arc<FullTransaction>> {
-        self.keeper.subscriptions.failures.subscribe(()).await
-    }
-
     /// Subscribes to one execution result, including a result still in the recent-status cache.
     /// Does not read the ledger; use [`Self::status`] to look up older results.
     /// Admission rejections are request-specific and do not notify observers.
@@ -224,59 +209,77 @@ impl<'a> TransactionsAccessor<'a> {
     /// Returns the committed result for the caller to complete its request.
     pub fn commit_execution(&self, mut txn: FullTransaction) -> Result<TransactionResult<()>> {
         let subs = &self.keeper.subscriptions;
-        let success =
-            txn.execution.result.as_ref().is_ok_and(|execution| execution.was_successful());
-        // Class-level checks are atomic. Keyed maps are accessed only for delivery.
-        let logs = txn.execution.result.is_ok() && !subs.logs.is_empty();
-        let failures = !success && !subs.failures.is_empty();
-        let transactions = subs.transactions.sender();
-        let notify = logs || failures || transactions.is_some();
-        let commit = execution_commit(&mut txn, notify);
-        self.keeper.ledger.appender.send(commit.event)?;
+        let observers = subs.transaction_observers(&txn.execution);
+        let retain_execution = observers.is_some();
+        // One snapshot covers the transaction and its writes, even if the
+        // adapter replaces its interests while this commit is in progress.
+        let snapshot = subs.feed.publisher();
+        let publisher = snapshot.as_deref();
+        let commit = execution_commit(&mut txn, retain_execution);
+        let succeeded = commit.status.result.is_ok();
+        let transaction_publisher =
+            publisher.filter(|publisher| publisher.wants_transaction(&txn.transaction, succeeded));
+        let signature = commit.execution.header.signature;
+        // Keep metadata inline unless the ledger and feed both need to own it.
+        let (event, feed_execution) = match transaction_publisher {
+            Some(publisher) => {
+                let execution = Arc::new(commit.execution);
+                let event = Event::SharedExecution {
+                    execution: execution.clone(),
+                    accounts: commit.accounts,
+                };
+                (event, Some((publisher, execution)))
+            }
+            None => {
+                let event = Event::Execution {
+                    execution: commit.execution,
+                    accounts: commit.accounts,
+                };
+                (event, None)
+            }
+        };
+        self.keeper.ledger.appender.send(event)?;
 
-        if let Some(execution) = self.commit_state_transitions(&txn.execution.result)? {
-            subs.send_accounts(&execution.loaded_transaction.accounts);
+        let accounts = txn
+            .execution
+            .result
+            .as_mut()
+            .ok()
+            .filter(|_| succeeded)
+            .map(|execution| execution.loaded_transaction.accounts.as_mut_slice())
+            .unwrap_or_default();
+        let mut dirty = self.commit_writes(accounts)?;
+        let observer_delivery = match feed_execution {
+            Some((publisher, execution)) => {
+                // Move the view into the feed. Copy its parsed frame only if
+                // full-result observers may also need the transaction.
+                let delivery = observers.map(|observers| (observers, txn.transaction.clone()));
+                publisher.publish_transaction(txn.transaction, execution);
+                delivery
+            }
+            None => observers.map(|observers| (observers, txn.transaction)),
+        };
+        if succeeded {
+            subs.publish_accounts(&mut dirty, txn.execution.slot, publisher, retain_execution);
             while let Some(msg) = TlsManager::dequeue() {
                 subs.services.send(|| msg);
             }
         }
-        if notify {
-            // Keep routing keys separate so unmatched log subscriptions never
-            // force account materialization or allocate the shared payload.
-            let keys: SmallVec<[Pubkey; 8]> = if logs {
-                SmallVec::from_slice(txn.transaction.static_account_keys())
-            } else {
-                SmallVec::new()
-            };
-            let txn = LazyCell::new(|| {
-                // Queues outlive the execution barrier. Copy borrowed images
-                // once, before sharing, while account ownership protects them.
-                if let Ok(execution) = &mut txn.execution.result {
-                    for (_, account) in &mut execution.loaded_transaction.accounts {
-                        if matches!(account.cow(), CoWAccount::Borrowed(_)) {
-                            *account = account.clone();
-                        }
-                    }
-                }
-                Arc::new(txn)
+        // Release the account borrows before handing off the full transaction.
+        drop(dirty);
+        if let Some((observers, transaction)) = observer_delivery {
+            observers.publish(FullTransaction {
+                transaction,
+                execution: txn.execution,
             });
-            for key in keys {
-                subs.logs.send_with(&key, || Arc::clone(&txn));
-            }
-            if failures {
-                subs.failures.send_with(&(), || Arc::clone(&txn));
-            }
-            if let Some(sender) = transactions {
-                let _ = sender.send(Arc::clone(&txn));
-            }
         }
-        // Clear TLS unconditionally so unsent messages cannot leak into the next transaction.
+        // Discard any service messages from failed execution rather than publishing them.
         TlsManager::clear();
         // Cache before fanout so a subscriber that misses delivery can still
         // discover the committed result.
-        let key = &signature_prefix(&commit.signature);
+        let key = &signature_prefix(&signature);
         self.keeper.caches.signatures.update(key, Some(commit.status.clone()));
-        subs.signatures.send(&commit.signature, &commit.status);
+        subs.signatures.send(&signature, &commit.status);
         Ok(commit.status.result)
     }
 
@@ -286,9 +289,16 @@ impl<'a> TransactionsAccessor<'a> {
     pub fn commit_replay(
         &self,
         transaction: &ResolvedTransaction,
-        execution: &ExecutionRecord,
+        mut execution: ExecutionRecord,
     ) -> Result<()> {
-        self.commit_state_transitions(&execution.result)?;
+        let accounts = execution
+            .result
+            .as_mut()
+            .ok()
+            .filter(|execution| execution.was_successful())
+            .map(|execution| execution.loaded_transaction.accounts.as_mut_slice())
+            .unwrap_or_default();
+        self.commit_writes(accounts)?;
         let signature = transaction.signatures()[0];
         let status = transaction_status(&execution.result, execution.slot);
         let key = signature_prefix(&signature);
@@ -296,19 +306,34 @@ impl<'a> TransactionsAccessor<'a> {
         Ok(())
     }
 
-    /// Commits one accepted transaction to accountsdb, writing dirty accounts
-    /// only for successful execution and returning it for downstream fanout.
-    fn commit_state_transitions<'t>(
+    /// Commits dirty writes and returns the same images for fanout. Accepted
+    /// failures still commit an empty set so the store counts the transaction.
+    fn commit_writes<'txn>(
         &self,
-        result: &'t TransactionProcessingResult,
-    ) -> Result<Option<&'t ExecutedTransaction>> {
-        let execution = result.as_ref().ok().filter(|e| e.was_successful());
-        let accounts = execution
-            .into_iter()
-            .flat_map(|execution| execution.loaded_transaction.accounts.iter())
-            .filter(|(id, a)| a.dirty() && !sysvar::instructions::check_id(id));
-        self.keeper.accountsdb.commit(accounts)?;
-        Ok(execution.map(|execution| &**execution))
+        accounts: &'txn mut [AccountEntry],
+    ) -> Result<SmallVec<[&'txn mut AccountEntry; 8]>> {
+        // A non-persisted write can recycle its old span during commit. Its
+        // volatile image and live observers must not read that span afterward.
+        let mut dirty: SmallVec<[&mut AccountEntry; 8]> = SmallVec::new();
+        for entry in accounts {
+            let account = &mut entry.1;
+            if !account.dirty() {
+                continue;
+            }
+            let retires_borrow = matches!(account.cow(), CoWAccount::Borrowed(_))
+                && !account.mode().requires_persistence();
+            if retires_borrow {
+                *account = account.clone();
+            }
+            dirty.push(entry);
+        }
+        // The synthetic instructions image is never written to AccountsDB.
+        let writes = dirty
+            .iter()
+            .map(|entry| &**entry)
+            .filter(|(key, _)| !sysvar::instructions::check_id(key));
+        self.keeper.accountsdb.commit(writes)?;
+        Ok(dirty)
     }
 }
 
@@ -361,6 +386,11 @@ impl<'a> BlocksAccessor<'a> {
         self.keeper.caches.blocks.push(*block);
         self.keeper.accounts().update_sysvars(*block)?;
         self.keeper.accounts().set_slot(block.slot)?;
+        // The sequencer drained the slot's executors before entering this path.
+        // Publish the boundary only after its state changes have succeeded.
+        if !replay && let Some(publisher) = self.keeper.subscriptions.feed.publisher().as_deref() {
+            publisher.publish_slot(*block);
+        }
         Ok(())
     }
 }

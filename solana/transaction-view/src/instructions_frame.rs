@@ -11,7 +11,7 @@ use {
 };
 
 /// Contains metadata about the instructions in a transaction packet.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum InstructionsFrame {
     LegacyAndV0 {
         /// The number of instructions in the transaction.
@@ -27,7 +27,7 @@ pub(crate) enum InstructionsFrame {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LegacyAndV0InstructionFrame {
     num_accounts: u16,
     data_len: u16,
@@ -37,7 +37,7 @@ pub struct LegacyAndV0InstructionFrame {
 
 #[allow(dead_code)]
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct V1InstructionHeader {
     program_id_index: u8,
     num_accounts: u8,
