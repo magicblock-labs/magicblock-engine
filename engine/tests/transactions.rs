@@ -346,6 +346,7 @@ async fn failed_execution_surfaces_error_result() {
     let Update::Transaction { execution, .. } = feed.recv().await.unwrap().unwrap().update else {
         panic!("the failed transaction still reaches the feed");
     };
+    assert_eq!(execution.header.signature, signature);
     assert_eq!(execution.header.result, Err(error));
     assert!(
         matches!(
