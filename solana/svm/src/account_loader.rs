@@ -277,9 +277,7 @@ mod tests {
         },
         ahash::AHashMap,
         rand::prelude::*,
-        solana_account::{
-            Account, AccountSharedData, ReadableAccount, WritableAccount, state_traits::StateMut,
-        },
+        solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount},
         solana_clock::Slot,
         solana_hash::Hash,
         solana_instruction::{AccountMeta, Instruction},
@@ -1293,7 +1291,9 @@ mod tests {
 
                     if has_programdata || rng.random() {
                         account
-                            .set_state(&UpgradeableLoaderState::Program { programdata_address })
+                            .serialize_data(&UpgradeableLoaderState::Program {
+                                programdata_address,
+                            })
                             .unwrap();
                     }
                 }

@@ -31,23 +31,45 @@ pub struct Account {
 #[cfg(feature = "serde")]
 mod account_serialize {
     use {
-        crate::ReadableAccount,
+        super::ReadableAccount,
         serde::{Serialize, ser::Serializer},
         solana_clock::Epoch,
         solana_pubkey::Pubkey,
     };
+    #[cfg(feature = "wincode")]
+    use {
+        super::{Account, AccountSharedData},
+        std::mem::MaybeUninit,
+        wincode::{
+            ReadResult, SchemaRead, SchemaWrite, WriteResult,
+            config::Config,
+            io::{Reader, Writer},
+        },
+    };
 
-    #[repr(C)]
+    /// SDK account fields, excluding Engine storage and lifecycle metadata.
     #[derive(serde::Serialize)]
+    #[cfg_attr(feature = "wincode", derive(wincode::SchemaWrite))]
     #[serde(rename_all = "camelCase")]
-    /// Serialization shape shared by `Account` and `AccountSharedData`.
-    struct Account<'a> {
+    struct AccountRef<'a> {
         lamports: u64,
         #[serde(with = "serde_bytes")]
         data: &'a [u8],
         owner: &'a Pubkey,
         executable: bool,
         rent_epoch: Epoch,
+    }
+
+    impl<'a> AccountRef<'a> {
+        fn new(account: &'a impl ReadableAccount) -> Self {
+            Self {
+                lamports: account.lamports(),
+                data: account.data(),
+                owner: account.owner(),
+                executable: account.executable(),
+                rent_epoch: account.rent_epoch(),
+            }
+        }
     }
 
     /// Serializes any readable account using the canonical `Account` layout.
@@ -58,14 +80,32 @@ mod account_serialize {
     where
         S: Serializer,
     {
-        let account = Account {
-            lamports: account.lamports(),
-            data: account.data(),
-            owner: account.owner(),
-            executable: account.executable(),
-            rent_epoch: account.rent_epoch(),
-        };
-        account.serialize(serializer)
+        AccountRef::new(account).serialize(serializer)
+    }
+
+    // SAFETY: Size and write both delegate to the same derived SDK field layout.
+    #[cfg(feature = "wincode")]
+    unsafe impl<C: Config> SchemaWrite<C> for AccountSharedData {
+        type Src = Self;
+
+        fn size_of(src: &Self) -> WriteResult<usize> {
+            <AccountRef<'_> as SchemaWrite<C>>::size_of(&AccountRef::new(src))
+        }
+
+        fn write(writer: impl Writer, src: &Self) -> WriteResult<()> {
+            <AccountRef<'_> as SchemaWrite<C>>::write(writer, &AccountRef::new(src))
+        }
+    }
+
+    // SAFETY: Decode through the owned SDK account schema before initializing the destination.
+    #[cfg(feature = "wincode")]
+    unsafe impl<'de, C: Config> SchemaRead<'de, C> for AccountSharedData {
+        type Dst = Self;
+
+        fn read(reader: impl Reader<'de>, dst: &mut MaybeUninit<Self>) -> ReadResult<()> {
+            dst.write(<Account as SchemaRead<'de, C>>::get(reader)?.into());
+            Ok(())
+        }
     }
 }
 

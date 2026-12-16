@@ -1,0 +1,68 @@
+# Based on Agave v4.5.0 (889c59a6add6); excludes BigTable block components.
+[package]
+name = "solana-transaction-status"
+description = "Solana transaction status types"
+documentation = "https://docs.rs/solana-transaction-status"
+version = "4.5.0"
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+rustdoc-args = ["--cfg=docsrs"]
+
+[features]
+agave-unstable-api = []
+
+[dependencies]
+Inflector = "0.11.4"
+agave-reserved-account-keys = { version = "=4.5.0", features = ["agave-unstable-api"] }
+base64 = { workspace = true }
+borsh = { version = "1.8.1", features = ["derive", "unstable__schema"] }
+bs58 = { version = "0.5.1", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0.154"
+solana-account-decoder = { version = "=4.5.0", features = ["agave-unstable-api"] }
+solana-address-lookup-table-interface = { version = "4.0.0", features = ["wincode"] }
+solana-clock = { workspace = true }
+solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
+solana-loader-v2-interface = { version = "3.1.0", features = ["wincode"] }
+solana-loader-v3-interface = { workspace = true, features = ["wincode"] }
+solana-message = { workspace = true }
+solana-program-option = "3.1.0"
+solana-pubkey = { workspace = true }
+solana-reward-info = { version = "9.0.0", features = ["wincode"] }
+solana-sdk-ids = { workspace = true }
+solana-signature = { workspace = true }
+solana-stake-interface = { version = "5.1.1", features = ["serde", "wincode"] }
+solana-system-interface = { workspace = true, features = ["alloc", "serde", "wincode"] }
+solana-transaction = { workspace = true, features = ["wincode"] }
+solana-transaction-error = { workspace = true }
+solana-transaction-status-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
+solana-vote-interface = { version = "7.3.0", features = ["serde", "wincode"] }
+solana-zk-sdk-pod = "0.1.2"
+spl-associated-token-account-interface = { version = "2.0.0", features = ["borsh"] }
+spl-memo-interface = "2.1.0"
+spl-token-2022-interface = "4.0.0"
+spl-token-group-interface = "0.7.2"
+spl-token-interface = "3.0.0"
+spl-token-metadata-interface = "1.0.1"
+thiserror = { workspace = true }
+wincode = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+bencher = "0.1.5"
+bytemuck = { workspace = true }
+solana-pubkey = { workspace = true, features = ["rand"] }
+solana-transaction-status = { path = ".", features = ["agave-unstable-api"] }
+spl-token-confidential-transfer-proof-extraction = "0.7.0"
+
+[[bench]]
+name = "extract_memos"
+harness = false

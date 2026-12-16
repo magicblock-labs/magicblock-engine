@@ -403,6 +403,22 @@ fn test_account_cow() {
     assert_eq!(account2.owner(), &key);
     assert!(account2.executable());
     assert_eq!(account2.rent_epoch(), Epoch::MAX);
+
+    #[cfg(feature = "wincode")]
+    {
+        let (_buffer, borrowed) = make_borrowed(vec![1, 2, 3]);
+        for shared in [account2, borrowed] {
+            // Both backing stores use the SDK wire layout, not Engine's storage image.
+            let plain = Account::from(shared.clone());
+            let bytes = wincode::serialize(&shared).unwrap();
+            assert_eq!(bytes, wincode::serialize(&plain).unwrap());
+            assert_eq!(bytes, bincode::serialize(&plain).unwrap());
+            assert_eq!(
+                wincode::deserialize::<AccountSharedData>(&bytes).unwrap(),
+                shared
+            );
+        }
+    }
 }
 
 #[test]

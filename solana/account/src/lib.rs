@@ -7,7 +7,7 @@ mod codec;
 mod cow;
 mod mode;
 mod patch;
-#[cfg(any(feature = "bincode", feature = "wincode"))]
+#[cfg(feature = "wincode")]
 pub mod state_traits;
 #[cfg(feature = "bincode")]
 mod sysvar;
