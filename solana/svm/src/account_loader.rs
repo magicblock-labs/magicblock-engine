@@ -12,7 +12,7 @@ use {
     solana_sdk_ids::sysvar,
     solana_svm_callback::TransactionProcessingCallback,
     solana_svm_transaction::svm_message::SVMMessage,
-    solana_transaction_context::{IndexOfAccount, transaction_accounts::KeyedAccountSharedData},
+    solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
     solana_transaction_error::{TransactionError, TransactionResult as Result},
 };
 
@@ -107,14 +107,10 @@ impl LoadedTransactionAccount {
 
 /// Accounts and execution metadata needed to run one transaction.
 #[derive(PartialEq, Eq, Debug, Clone, Default)]
-#[cfg_attr(
-    feature = "dev-context-only-utils",
-    field_qualifiers(program_indices(pub), compute_budget(pub))
-)]
+#[cfg_attr(feature = "dev-context-only-utils", field_qualifiers(compute_budget(pub)))]
 pub struct LoadedTransaction {
     /// Transaction accounts in message account-key order.
     pub accounts: Vec<KeyedAccountSharedData>,
-    pub(crate) program_indices: Vec<IndexOfAccount>,
     /// Fee metadata carried through for callers that still consume it.
     pub fee_details: FeeDetails,
     pub(crate) compute_budget: SVMTransactionExecutionBudget,
@@ -136,7 +132,6 @@ pub(crate) fn load_transaction<CB: TransactionProcessingCallback>(
     match load_result {
         Ok(loaded_tx_accounts) => TransactionLoadResult::Loaded(LoadedTransaction {
             accounts: loaded_tx_accounts.accounts,
-            program_indices: loaded_tx_accounts.program_indices,
             fee_details: validation_details.fee_details,
             compute_budget: validation_details.compute_budget,
             loaded_accounts_data_size: loaded_tx_accounts.loaded_accounts_data_size,
@@ -148,7 +143,6 @@ pub(crate) fn load_transaction<CB: TransactionProcessingCallback>(
 #[derive(PartialEq, Eq, Debug, Clone)]
 struct LoadedTransactionAccounts {
     pub(crate) accounts: Vec<KeyedAccountSharedData>,
-    pub(crate) program_indices: Vec<IndexOfAccount>,
     pub(crate) loaded_accounts_data_size: u32,
 }
 
@@ -182,7 +176,6 @@ fn load_transaction_accounts<CB: TransactionProcessingCallback>(
 
     let mut loaded_transaction_accounts = LoadedTransactionAccounts {
         accounts: Vec::with_capacity(account_keys.len()),
-        program_indices: Vec::with_capacity(message.num_instructions()),
         loaded_accounts_data_size: 0,
     };
 
@@ -209,19 +202,15 @@ fn load_transaction_accounts<CB: TransactionProcessingCallback>(
         collect_loaded_account(account_key, loaded_account)?;
     }
 
-    for (program_id, instruction) in message.program_instructions_iter() {
+    for (program_id, _) in message.program_instructions_iter() {
         let Some(program_account) = account_loader.get_account_shared_data(program_id) else {
             return Err(TransactionError::ProgramAccountNotFound);
         };
 
-        let owner_id = program_account.0.owner();
+        let owner_id = program_account.owner();
         if !PROGRAM_OWNERS.contains(owner_id) {
             return Err(TransactionError::InvalidProgramForExecution);
         }
-
-        loaded_transaction_accounts
-            .program_indices
-            .push(instruction.program_id_index as IndexOfAccount);
     }
 
     Ok(loaded_transaction_accounts)
@@ -242,7 +231,7 @@ fn load_transaction_account<CB: TransactionProcessingCallback>(
     }
     Ok(account_loader
         .get_account_shared_data(account_key)
-        .map(|a| LoadedTransactionAccount::new(a.0))
+        .map(LoadedTransactionAccount::new)
         .unwrap_or_else(|| LoadedTransactionAccount::new(Default::default())))
 }
 
@@ -312,7 +301,9 @@ mod tests {
         },
         solana_signature::Signature,
         solana_signer::Signer,
-        solana_svm_callback::{AccountState, InvokeContextCallback, TransactionProcessingCallback},
+        solana_svm_callback::{
+            AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
+        },
         solana_system_interface::instruction as system_instruction,
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         solana_transaction_context::{
@@ -321,7 +312,6 @@ mod tests {
         solana_transaction_error::TransactionError,
         std::{
             borrow::Cow,
-            cell::RefCell,
             collections::{HashMap, HashSet},
             sync::Arc,
         },
@@ -337,33 +327,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct TestCallbacks {
         accounts_map: HashMap<Pubkey, (AccountSharedData, Slot)>,
-        #[allow(clippy::type_complexity)]
-        inspected_accounts:
-            RefCell<HashMap<Pubkey, Vec<(Option<AccountSharedData>, /* is_writable */ bool)>>>,
     }
 
     impl InvokeContextCallback for TestCallbacks {}
 
-    impl TransactionProcessingCallback for TestCallbacks {
-        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
-            self.accounts_map.get(pubkey).map(|(account, slot)| (account.clone(), *slot))
-        }
+    impl TransactionProcessingCallback for TestCallbacks {}
 
-        fn inspect_account(
-            &self,
-            address: &Pubkey,
-            account_state: AccountState,
-            is_writable: bool,
-        ) {
-            let account = match account_state {
-                AccountState::Dead => None,
-                AccountState::Alive(account) => Some(account.clone()),
-            };
-            self.inspected_accounts
-                .borrow_mut()
-                .entry(*address)
-                .or_default()
-                .push((account, is_writable));
+    impl AccountLoadCallback for TestCallbacks {
+        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
+            self.accounts_map.get(pubkey).map(|(account, _)| account.clone())
         }
     }
 
@@ -376,10 +348,7 @@ mod tests {
         for (pubkey, account) in accounts {
             accounts_map.insert(*pubkey, (account.clone(), 1));
         }
-        let callbacks = TestCallbacks {
-            accounts_map,
-            ..Default::default()
-        };
+        let callbacks = TestCallbacks { accounts_map };
         load_transaction(
             &callbacks,
             &sanitized_tx,
@@ -516,11 +485,7 @@ mod tests {
 
         match &load_results {
             TransactionLoadResult::Loaded(loaded_transaction) => {
-                assert_eq!(loaded_transaction.accounts.len(), 2);
-                assert_eq!(loaded_transaction.accounts[0].1, accounts[0].1);
-                assert_eq!(loaded_transaction.accounts[1].1, accounts[1].1);
-                assert_eq!(loaded_transaction.program_indices.len(), 1);
-                assert_eq!(loaded_transaction.program_indices[0], 1);
+                assert_eq!(loaded_transaction.accounts, accounts);
             }
             TransactionLoadResult::NotLoaded(e) => panic!("{e}"),
         }
@@ -567,11 +532,7 @@ mod tests {
 
         match &loaded_accounts {
             TransactionLoadResult::Loaded(loaded_transaction) => {
-                assert_eq!(loaded_transaction.accounts.len(), 3);
-                assert_eq!(loaded_transaction.accounts[0].1, accounts[0].1);
-                assert_eq!(loaded_transaction.program_indices.len(), 2);
-                assert_eq!(loaded_transaction.program_indices[0], 1);
-                assert_eq!(loaded_transaction.program_indices[1], 2);
+                assert_eq!(loaded_transaction.accounts, accounts);
             }
             TransactionLoadResult::NotLoaded(e) => panic!("{e}"),
         }
@@ -587,10 +548,7 @@ mod tests {
         for (pubkey, account) in accounts {
             accounts_map.insert(*pubkey, (account.clone(), 1));
         }
-        let callbacks = TestCallbacks {
-            accounts_map,
-            ..Default::default()
-        };
+        let callbacks = TestCallbacks { accounts_map };
         load_transaction(&callbacks, &tx, ValidatedTransactionDetails::default())
     }
 
@@ -619,7 +577,6 @@ mod tests {
     fn test_increase_calculated_data_size() {
         let mut acc = LoadedTransactionAccounts {
             accounts: vec![],
-            program_indices: vec![],
             loaded_accounts_data_size: 0,
         };
 
@@ -686,7 +643,6 @@ mod tests {
             result.unwrap(),
             LoadedTransactionAccounts {
                 accounts: vec![(fee_payer_address, fee_payer_account)],
-                program_indices: vec![],
                 loaded_accounts_data_size: TRANSACTION_ACCOUNT_BASE_SIZE as u32,
             }
         );
@@ -856,7 +812,6 @@ mod tests {
                         mock_bank.accounts_map[&key1.pubkey()].0.clone()
                     ),
                 ],
-                program_indices: vec![1],
                 loaded_accounts_data_size,
             }
         );
@@ -1007,7 +962,6 @@ mod tests {
                         mock_bank.accounts_map[&key1.pubkey()].0.clone()
                     ),
                 ],
-                program_indices: vec![1],
                 loaded_accounts_data_size,
             }
         );
@@ -1081,7 +1035,6 @@ mod tests {
                     ),
                     (key3.pubkey(), account_data),
                 ],
-                program_indices: vec![1, 1],
                 loaded_accounts_data_size,
             }
         );
@@ -1222,7 +1175,6 @@ mod tests {
                     ),
                     (key3.pubkey(), account_data),
                 ],
-                program_indices: vec![1, 1],
                 fee_details: FeeDetails::default(),
                 compute_budget: SVMTransactionExecutionBudget::default(),
                 loaded_accounts_data_size,

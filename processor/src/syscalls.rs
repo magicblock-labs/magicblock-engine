@@ -59,11 +59,13 @@ fn unchanged_copy(
     }
     let mapping = context.memory_contexts.memory_mapping().ok()?;
     let (_, region) = mapping.find_region(dst)?;
-    if region.writable {
+    if region.host_buffer().is_mutable() {
         return None;
     }
-    let metadata = &context.get_syscall_context().ok()?.accounts_metadata;
-    let index = metadata.iter().position(|account| account.vm_data_addr == region.vm_addr)?;
+    let metadata = &context.memory_contexts.memory_context_abi_v1().ok()?.accounts_metadata;
+    let index = metadata
+        .iter()
+        .position(|account| account.vm_data_addr == region.vm_addr_range().start)?;
     let transaction = &context.transaction_context;
     let instruction = transaction.get_current_instruction_context().ok()?;
     let account = instruction.instruction_accounts().get(index)?;

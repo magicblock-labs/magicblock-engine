@@ -5,30 +5,10 @@ use {
 
 /// Max instruction stack depth. This is the maximum nesting of instructions that can happen during
 /// a transaction.
-pub const MAX_INSTRUCTION_STACK_DEPTH: usize = 5;
-/// Max instruction stack depth with SIMD-0268 enabled. Allows 8 nested CPIs.
-pub const MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268: usize = 9;
-
-fn get_max_instruction_stack_depth(simd_0268_active: bool) -> usize {
-    if simd_0268_active {
-        MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268
-    } else {
-        MAX_INSTRUCTION_STACK_DEPTH
-    }
-}
+pub const MAX_INSTRUCTION_STACK_DEPTH: usize = 9;
 
 /// Default CPI invocation cost.
-pub const DEFAULT_INVOCATION_COST: u64 = 1000;
-/// CPI invocation cost with SIMD-0339 active.
-pub const INVOKE_UNITS_COST_SIMD_0339: u64 = 946;
-
-fn get_invoke_unit_cost(simd_0339_active: bool) -> u64 {
-    if simd_0339_active {
-        INVOKE_UNITS_COST_SIMD_0339
-    } else {
-        DEFAULT_INVOCATION_COST
-    }
-}
+pub const DEFAULT_INVOCATION_COST: u64 = 946;
 
 /// Max call depth. This is the maximum nesting of SBF to SBF call that can happen within a program.
 pub const MAX_CALL_DEPTH: usize = 64;
@@ -80,16 +60,9 @@ pub struct SVMTransactionExecutionBudget {
 
 impl Default for SVMTransactionExecutionBudget {
     fn default() -> Self {
-        Self::new_with_defaults(/* simd_0268_active */ false)
-    }
-}
-
-impl SVMTransactionExecutionBudget {
-    /// Creates the default execution budget for the selected feature state.
-    pub fn new_with_defaults(simd_0268_active: bool) -> Self {
-        SVMTransactionExecutionBudget {
+        Self {
             compute_unit_limit: u64::from(MAX_COMPUTE_UNIT_LIMIT),
-            max_instruction_stack_depth: get_max_instruction_stack_depth(simd_0268_active),
+            max_instruction_stack_depth: MAX_INSTRUCTION_STACK_DEPTH,
             max_instruction_trace_length: MAX_INSTRUCTION_TRACE_LENGTH,
             sha256_max_slices: 20_000,
             max_call_depth: MAX_CALL_DEPTH,
@@ -99,8 +72,24 @@ impl SVMTransactionExecutionBudget {
     }
 }
 
+impl SVMTransactionExecutionBudget {
+    /// The feature argument is retained for Agave callers; Engine always allows eight nested CPIs.
+    pub fn new_with_defaults(_simd_0268_active: bool) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SVMTransactionExecutionCost {
+    /// Big integer modular exponentiation base cost
+    pub big_modular_exponentiation_base_cost: u64,
+    /// Big integer modular exponentiation cost divisor.
+    /// The modular exponentiation cost is the SIMD-0529 operand complexity
+    /// times the number of multiplications for the exponent's 64-bit words,
+    /// divided by this divisor and rounded up, plus
+    /// `big_modular_exponentiation_base_cost`. An exponent of 1 is priced as a
+    /// single modular reduction with a fixed divisor of 15 instead.
+    pub big_modular_exponentiation_cost_divisor: u64,
     /// Number of compute units consumed by a log_u64 call
     pub log_64_units: u64,
     /// Number of compute units consumed by a create_program_address call
@@ -209,20 +198,32 @@ pub struct SVMTransactionExecutionCost {
     pub bls12_381_one_pair_cost: u64,
     /// Incremental number of compute units consumed per pair in a bls12_381 pairing.
     pub bls12_381_additional_pair_cost: u64,
+    /// Number of compute units consumed to add two secp256r1 points
+    pub secp256r1_add_cost: u64,
+    /// Number of compute units consumed to subtract two secp256r1 points
+    pub secp256r1_subtract_cost: u64,
+    /// Number of compute units consumed to multiply a secp256r1 point
+    pub secp256r1_multiply_cost: u64,
+    /// Number of compute units consumed for a multiscalar multiplication (msm) of secp256r1 points.
+    /// The total cost is calculated as `msm_base_cost + (length - 1) * msm_incremental_cost`.
+    pub secp256r1_msm_base_cost: u64,
+    /// Number of compute units consumed for a multiscalar multiplication (msm) of secp256r1 points.
+    /// The total cost is calculated as `msm_base_cost + (length - 1) * msm_incremental_cost`.
+    pub secp256r1_msm_incremental_cost: u64,
+    /// Number of compute units consumed to validate a secp256r1 point.
+    pub secp256r1_validate_cost: u64,
+    /// Number of compute units consumed to decompress a secp256r1 point.
+    pub secp256r1_decompress_cost: u64,
 }
 
 impl Default for SVMTransactionExecutionCost {
     fn default() -> Self {
-        Self::new_with_defaults(/* simd_0339_active */ false)
-    }
-}
-
-impl SVMTransactionExecutionCost {
-    pub fn new_with_defaults(simd_0339_active: bool) -> Self {
         SVMTransactionExecutionCost {
+            big_modular_exponentiation_base_cost: 50,
+            big_modular_exponentiation_cost_divisor: 4,
             log_64_units: 100,
             create_program_address_units: 1500,
-            invoke_units: get_invoke_unit_cost(simd_0339_active),
+            invoke_units: DEFAULT_INVOCATION_COST,
             sha256_base_cost: 85,
             sha256_byte_cost: 1,
             log_pubkey_units: 100,
@@ -269,9 +270,18 @@ impl SVMTransactionExecutionCost {
             bls12_381_g2_validate_cost: 1_968,
             bls12_381_one_pair_cost: 25_445,
             bls12_381_additional_pair_cost: 13_023,
+            secp256r1_add_cost: 520,
+            secp256r1_subtract_cost: 520,
+            secp256r1_multiply_cost: 9_000,
+            secp256r1_msm_base_cost: 9_000,
+            secp256r1_msm_incremental_cost: 3_800,
+            secp256r1_validate_cost: 20,
+            secp256r1_decompress_cost: 610,
         }
     }
+}
 
+impl SVMTransactionExecutionCost {
     /// Returns cost of the Poseidon hash function for the given number of
     /// inputs is determined by the following quadratic function:
     ///
@@ -298,6 +308,80 @@ impl SVMTransactionExecutionCost {
 
         Some(final_result)
     }
+
+    /// Compute the operation cost of a big integer modular exponentiation, i.e. the
+    /// cost charged on top of the flat `big_modular_exponentiation_base_cost`.
+    pub fn big_mod_exp_operation_cost(
+        &self,
+        base_len: u64,
+        modulus_len: u64,
+        exponent: &[u8],
+    ) -> Option<u64> {
+        let input_len = base_len.max(modulus_len);
+        let mult_complexity = big_mod_exp_mult_complexity(input_len)?;
+        let (operation_complexity, divisor) = if big_mod_exp_is_one_le(exponent) {
+            (mult_complexity, BIG_MOD_EXP_MOD_REDUCTION_CU_DIVISOR)
+        } else {
+            let exponent_words =
+                big_mod_exp_adjusted_exponent_length(exponent).checked_div(64)?.checked_add(1)?;
+            let multiplications = BIG_MOD_EXP_MULTIPLICATIONS_PER_EXPONENT_WORD
+                .checked_mul(exponent_words)?
+                .checked_add(BIG_MOD_EXP_SETUP_MULTIPLICATIONS)?;
+            (
+                mult_complexity.checked_mul(u128::from(multiplications))?,
+                self.big_modular_exponentiation_cost_divisor,
+            )
+        };
+        let divisor = u128::from(divisor);
+        if divisor == 0 {
+            return None;
+        }
+
+        let operation_cost = operation_complexity
+            .checked_add(divisor.checked_sub(1)?)?
+            .checked_div(divisor)?;
+        u64::try_from(operation_cost).ok()
+    }
+}
+
+const BIG_MOD_EXP_MULT_COMPLEXITY_CONSTANT: u64 = 22;
+const BIG_MOD_EXP_SETUP_MULTIPLICATIONS: u64 = 12;
+const BIG_MOD_EXP_MULTIPLICATIONS_PER_EXPONENT_WORD: u64 = 80;
+const BIG_MOD_EXP_MOD_REDUCTION_CU_DIVISOR: u64 = 15;
+
+fn big_mod_exp_mult_complexity(input_len: u64) -> Option<u128> {
+    let operand_words = u128::from(input_len.div_ceil(8));
+    operand_words
+        .checked_mul(operand_words)?
+        .checked_add(u128::from(BIG_MOD_EXP_MULT_COMPLEXITY_CONSTANT))
+}
+
+fn big_mod_exp_highest_set_bit_index_le(bytes: &[u8]) -> Option<u64> {
+    bytes.iter().enumerate().rev().find_map(|(index, byte)| {
+        (*byte != 0).then(|| {
+            (index as u64)
+                .saturating_mul(u64::from(u8::BITS))
+                .saturating_add(u64::from(7_u32.saturating_sub(byte.leading_zeros())))
+        })
+    })
+}
+
+fn big_mod_exp_adjusted_exponent_length(exponent: &[u8]) -> u64 {
+    if exponent.len() <= 32 {
+        big_mod_exp_highest_set_bit_index_le(exponent).unwrap_or(0)
+    } else {
+        let (trailing_bytes, most_significant_32_bytes) =
+            exponent.split_at(exponent.len().saturating_sub(32));
+        (trailing_bytes.len() as u64)
+            .saturating_mul(u64::from(u8::BITS))
+            .saturating_add(
+                big_mod_exp_highest_set_bit_index_le(most_significant_32_bytes).unwrap_or(0),
+            )
+    }
+}
+
+fn big_mod_exp_is_one_le(bytes: &[u8]) -> bool {
+    matches!(bytes.split_first(), Some((1, rest)) if rest.iter().all(|byte| *byte == 0))
 }
 
 /// Execution budget, loaded-data limit, and fee metadata for one transaction.

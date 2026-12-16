@@ -1,4 +1,4 @@
-msrv = "1.96.1"
+msrv = "1.99.1"
 
 cognitive-complexity-threshold = 20
 

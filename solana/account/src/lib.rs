@@ -7,7 +7,7 @@ mod codec;
 mod cow;
 mod mode;
 mod patch;
-#[cfg(feature = "bincode")]
+#[cfg(any(feature = "bincode", feature = "wincode"))]
 pub mod state_traits;
 #[cfg(feature = "bincode")]
 mod sysvar;
@@ -30,6 +30,20 @@ pub use sysvar::{
     create_account_with_fields, from_account, to_account,
 };
 pub use traits::{ReadableAccount, WritableAccount, accounts_equal};
+
+// Matches the SDK config and the maximum on-chain account data length.
+#[cfg(feature = "wincode")]
+const WINCODE_PREALLOC_LIMIT: usize = 10 * 1024 * 1024;
+
+/// Wincode configuration for typed account state.
+#[cfg(feature = "wincode")]
+pub type WincodeConfig = wincode::config::Configuration<true, WINCODE_PREALLOC_LIMIT>;
+
+/// Uses the bincode-compatible wire format and permits allocations up to the account data limit.
+#[cfg(feature = "wincode")]
+pub const WINCODE_CONFIG: WincodeConfig = wincode::config::Configuration::default()
+    .with_preallocation_size_limit::<WINCODE_PREALLOC_LIMIT>(
+);
 
 #[cfg(test)]
 mod tests;

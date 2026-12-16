@@ -5,10 +5,9 @@ use solana_sysvar::fees::Fees;
 use solana_sysvar::recent_blockhashes::RecentBlockhashes;
 use {
     crate::invoke_context::InvokeContext,
-    serde::de::DeserializeOwned,
     solana_clock::Clock,
     solana_epoch_schedule::EpochSchedule,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_last_restart_slot::LastRestartSlot,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -16,6 +15,7 @@ use {
     solana_svm_type_overrides::sync::Arc,
     solana_sysvar_id::SysvarId,
     solana_transaction_context::{IndexOfAccount, instruction::InstructionContext},
+    wincode::DeserializeOwned,
 };
 
 /// Serialized sysvars exposed to programs during execution.
@@ -58,30 +58,29 @@ impl SysvarCache {
         }
     }
 
-    fn get_sysvar_obj<T: DeserializeOwned>(
+    fn get_sysvar_obj<T: DeserializeOwned<Dst = T> + SysvarId>(
         &self,
-        sysvar_id: &Pubkey,
     ) -> Result<Arc<T>, InstructionError> {
-        if let Some(sysvar_buf) = self.sysvar_id_to_buffer(sysvar_id) {
-            bincode::deserialize(sysvar_buf)
-                .map(Arc::new)
-                .map_err(|_| InstructionError::UnsupportedSysvar)
-        } else {
-            Err(InstructionError::UnsupportedSysvar)
-        }
+        let data = self
+            .sysvar_id_to_buffer(&T::id())
+            .as_ref()
+            .ok_or(InstructionError::UnsupportedSysvar)?;
+        wincode::deserialize(data)
+            .map(Arc::new)
+            .map_err(|_| InstructionError::UnsupportedSysvar)
     }
 
     /// Stores a serialized clock sysvar.
     pub fn set_clock(&mut self, clock: &Clock) {
         let buffer = self.clock.get_or_insert_default();
         buffer.clear();
-        // bincode doesn't fail when writing to a correctly sized sysvar buffer.
-        let _ = bincode::serialize_into(buffer, clock);
+        // Fixed-width sysvars can always be serialized into a Vec.
+        let _ = wincode::serialize_into(buffer, clock);
     }
 
     /// Returns the cached clock sysvar.
     pub fn get_clock(&self) -> Result<Arc<Clock>, InstructionError> {
-        self.get_sysvar_obj(&Clock::id())
+        self.get_sysvar_obj()
     }
 
     /// Stores a serialized rent sysvar.
@@ -89,17 +88,17 @@ impl SysvarCache {
         let buffer = self.rent.get_or_insert_default();
         buffer.clear();
         // Rent serialization into a Vec cannot fail.
-        let _ = bincode::serialize_into(buffer, rent);
+        let _ = wincode::serialize_into(buffer, rent);
     }
 
     /// Returns the cached rent sysvar.
     pub fn get_rent(&self) -> Result<Arc<Rent>, InstructionError> {
-        self.get_sysvar_obj(&Rent::id())
+        self.get_sysvar_obj()
     }
 
     /// Returns the cached last-restart-slot sysvar.
     pub fn get_last_restart_slot(&self) -> Result<Arc<LastRestartSlot>, InstructionError> {
-        self.get_sysvar_obj(&LastRestartSlot::id())
+        self.get_sysvar_obj()
     }
 
     /// Returns the cached slot hashes sysvar.
@@ -141,37 +140,10 @@ impl SysvarCache {
         &mut self,
         mut get_account_data: F,
     ) {
-        if self.clock.is_none() {
-            get_account_data(&Clock::id(), &mut |data: &[u8]| {
-                if bincode::deserialize::<Clock>(data).is_ok() {
-                    self.clock = Some(data.to_vec());
-                }
-            });
-        }
-
-        if self.epoch_schedule.is_none() {
-            get_account_data(&EpochSchedule::id(), &mut |data: &[u8]| {
-                if bincode::deserialize::<EpochSchedule>(data).is_ok() {
-                    self.epoch_schedule = Some(data.to_vec());
-                }
-            });
-        }
-
-        if self.epoch_rewards.is_none() {
-            get_account_data(&EpochRewards::id(), &mut |data: &[u8]| {
-                if bincode::deserialize::<EpochRewards>(data).is_ok() {
-                    self.epoch_rewards = Some(data.to_vec());
-                }
-            });
-        }
-
-        if self.rent.is_none() {
-            get_account_data(&Rent::id(), &mut |data: &[u8]| {
-                if bincode::deserialize::<Rent>(data).is_ok() {
-                    self.rent = Some(data.to_vec());
-                }
-            });
-        }
+        fill_buffer::<Clock>(&mut self.clock, &mut get_account_data);
+        fill_buffer::<EpochSchedule>(&mut self.epoch_schedule, &mut get_account_data);
+        fill_buffer::<EpochRewards>(&mut self.epoch_rewards, &mut get_account_data);
+        fill_buffer::<Rent>(&mut self.rent, &mut get_account_data);
 
         if self.slot_hashes.is_none() {
             get_account_data(&SlotHashes::id(), &mut |data: &[u8]| {
@@ -182,18 +154,12 @@ impl SysvarCache {
             });
         }
 
-        if self.last_restart_slot.is_none() {
-            get_account_data(&LastRestartSlot::id(), &mut |data: &[u8]| {
-                if bincode::deserialize::<LastRestartSlot>(data).is_ok() {
-                    self.last_restart_slot = Some(data.to_vec());
-                }
-            });
-        }
+        fill_buffer::<LastRestartSlot>(&mut self.last_restart_slot, &mut get_account_data);
 
         #[allow(deprecated)]
         if self.fees.is_none() {
             get_account_data(&Fees::id(), &mut |data: &[u8]| {
-                if let Ok(fees) = bincode::deserialize(data) {
+                if let Ok(fees) = wincode::deserialize(data) {
                     self.fees = Some(fees);
                 }
             });
@@ -202,7 +168,7 @@ impl SysvarCache {
         #[allow(deprecated)]
         if self.recent_blockhashes.is_none() {
             get_account_data(&RecentBlockhashes::id(), &mut |data: &[u8]| {
-                if let Ok(recent_blockhashes) = bincode::deserialize(data) {
+                if let Ok(recent_blockhashes) = wincode::deserialize(data) {
                     self.recent_blockhashes = Some(recent_blockhashes);
                 }
             });
@@ -213,6 +179,21 @@ impl SysvarCache {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+fn fill_buffer<T: DeserializeOwned<Dst = T> + SysvarId>(
+    buffer: &mut Option<Vec<u8>>,
+    get_account_data: &mut impl FnMut(&Pubkey, &mut dyn FnMut(&[u8])),
+) {
+    if buffer.is_some() {
+        return;
+    }
+    get_account_data(&T::id(), &mut |data| {
+        // Validate the value but keep the account bytes, including padding.
+        if wincode::deserialize::<T>(data).is_ok() {
+            *buffer = Some(data.to_vec());
+        }
+    });
 }
 
 /// Sysvar accessors that also verify the instruction account matches the
@@ -285,7 +266,7 @@ pub mod get_sysvar_with_account_check {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, solana_sysvar::SysvarSerialize, test_case::test_case};
+    use {super::*, test_case::test_case};
 
     // sysvar cache provides the full account data of a sysvar
     // the setters MUST NOT be changed to serialize an object representation
@@ -293,14 +274,14 @@ mod tests {
     // this is meant to cover the cases:
     // * account data is larger than struct sysvar
     // * vector sysvar has fewer than its maximum entries
-    // if at any point the data is roundtripped through bincode, the vector will shrink
-    #[test_case(Clock::default(); "clock")]
-    #[test_case(Rent::default(); "rent")]
-    #[test_case(SlotHashes::default(); "slot_hashes")]
-    #[test_case(LastRestartSlot::default(); "last_restart_slot")]
-    fn test_sysvar_cache_preserves_bytes<T: SysvarSerialize>(_: T) {
+    // if at any point the data is decoded and re-encoded, the vector will shrink
+    #[test_case(Clock::default(), solana_clock::SIZE; "clock")]
+    #[test_case(Rent::default(), solana_rent::SIZE; "rent")]
+    #[test_case(SlotHashes::default(), solana_slot_hashes::SIZE; "slot_hashes")]
+    #[test_case(LastRestartSlot::default(), solana_last_restart_slot::SIZE; "last_restart_slot")]
+    fn test_sysvar_cache_preserves_bytes<T: SysvarId>(_: T, size: usize) {
         let id = T::id();
-        let size = T::size_of().saturating_mul(2);
+        let size = size.saturating_mul(2);
         let in_buf = vec![0; size];
 
         let mut sysvar_cache = SysvarCache::default();

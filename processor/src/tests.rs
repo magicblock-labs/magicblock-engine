@@ -17,7 +17,8 @@ use nucleus::{
 };
 use solana_account::{AccountMode, ReadableAccount};
 use solana_hash::Hash;
-use solana_instruction::{Instruction, error::InstructionError};
+use solana_instruction::Instruction;
+use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
 use solana_message::{
     VersionedMessage,

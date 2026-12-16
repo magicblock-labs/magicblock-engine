@@ -6,8 +6,8 @@ transactions and returns account changes; persistence, commit decisions, and
 deployment policy remain outside the runtime. Validator consensus and fork-management
 machinery aren't part of this boundary.
 
-The baseline is Agave **4.2.2**, with SDK account **4.3.1**. The
-[upgrade disposition](UPSTREAM-4.2.2.md) records upstream ports and intentional omissions.
+The baseline is Agave **4.5.0**, with SDK account **5.1.1**. The
+[upgrade disposition](UPSTREAM-4.5.0.md) records upstream ports and intentional omissions.
 The sections below describe the intentional runtime deviations and their
 cross-crate compatibility constraints; individual crate READMEs explain each layer.
 
@@ -84,9 +84,11 @@ mapped separately:
 | Deprecated loader: ABI v0 | Current account-data length. |
 | Loader-v2 and loader-v3: ABI v1 | Current length plus `MAX_PERMITTED_DATA_INCREASE`. |
 
-ABI v1 optionally includes direct account pointers. Direct mapping is the only
-runtime path; the removed `virtual_address_space_adjustments` and
-`account_data_direct_mapping` copy-based branches must not be restored.
+ABI v1 appends an aligned table of direct account pointers after the program ID
+(SIMD-0449). Registers `r3`, `r4`, and `r5` pass the instruction-data length,
+table address, and instruction account count, including duplicates (SIMD-0683).
+ABI v0 has neither addition. Direct mapping is the only runtime path; do not
+restore the removed copy-based branches.
 
 Borrowed or shared-owned writable data can initially be mapped read-only. A VM
 store enters `TransactionContext::access_violation_handler` to obtain mutable
@@ -110,13 +112,16 @@ deprecated loaders reserve only the original length.
 Engine composes account operations as atomic Magicblock transactions: private version
 127, using V1-shaped framing with a distinct prefix and a 16 MiB size limit. This
 allows chunked account patches within one transaction without widening standard policy.
-Standard Legacy, v0, and V1 versions accept up to `u16::MAX` bytes. Construction
-sets the final prefix before signing the exact message and requires the first
-static account to be the configured authority.
+Standard Legacy, v0, and V1 versions accept up to `u16::MAX` bytes. Standard V1
+allows 96 account keys. Private transaction construction sets the final prefix
+before signing the exact message and requires the configured authority as the
+first static account.
 
-Magicblock permits 255 instruction trace entries; CPI remains limited to 64 and
-reserves room for top-level instructions. V1-shaped address counts remain limited
-to 255. The standard instruction-sysvar encoding isn't enlarged: if a requested
+Magicblock permits 255 instruction trace entries; CPI remains limited to 64 trace
+entries and reserves room for top-level instructions. The runtime supports eight
+nested CPI calls (nine instruction stack frames including the top-level call).
+Private Magicblock transactions allow 255 account keys. The standard
+instruction-sysvar encoding isn't enlarged: if a requested
 sysvar can't represent the transaction, loading fails with
 `MaxLoadedAccountsDataSizeExceeded`, never an empty replacement sysvar.
 

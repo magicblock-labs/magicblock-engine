@@ -1,15 +1,19 @@
-//! Snapshot export helpers.
+//! Snapshot export and volatile data encoding.
 
 use std::{
     fs::{self, File},
-    io::{self, BufWriter},
-    path::PathBuf,
+    io::{self, BufReader, BufWriter},
+    path::{Path, PathBuf},
 };
 
 use nucleus::MB;
 use solana_account::OwnedAccount;
 use solana_pubkey::Pubkey;
 use tracing::info;
+use wincode::{
+    config::{Configuration, PREALLOCATION_SIZE_LIMIT_DISABLED, deserialize_from},
+    io::LimitReader,
+};
 
 use crate::{
     ACTIVE_DIR, AccountsDB,
@@ -20,6 +24,11 @@ use crate::{
 const PREFIX: &str = "snapshot-";
 /// Snapshot payload filename for the volatile store.
 pub(crate) const VOLATILE_DB_FILE: &str = "volatile.db";
+
+// The stream may contain accounts larger than wincode's default allocation limit.
+// Restore bounds each read by the remaining bytes in the file instead.
+const VOLATILE_CODEC: Configuration<true, PREALLOCATION_SIZE_LIMIT_DISABLED> =
+    Configuration::default().disable_preallocation_size_limit();
 
 /// Errors while writing a snapshot directory.
 #[derive(thiserror::Error, Debug)]
@@ -32,7 +41,7 @@ pub enum SnapshotError {
     Flush(#[from] heed::Error),
     /// Failed to serialize the volatile store into the snapshot.
     #[error("failed to serialize volatile store")]
-    Serde(#[from] Box<bincode::ErrorKind>),
+    Serde(#[from] wincode::WriteError),
     /// Failed to clone the active database tree into the snapshot slot.
     #[error("failed to clone snapshot tree")]
     FsClone(#[from] Box<clonetree::Error>),
@@ -53,10 +62,7 @@ pub struct Snapshot {
 impl Snapshot {
     /// Writes the captured volatile accounts and returns the tree's path.
     pub fn write_volatile(self) -> SnapshotResult<PathBuf> {
-        // Like the map, bincode encodes these pairs as a count followed by keys and values.
-        dump_volatile(self.directory.join(VOLATILE_DB_FILE), |writer| {
-            bincode::serialize_into(writer, &self.volatile)
-        })?;
+        dump_volatile(self.directory.join(VOLATILE_DB_FILE), &self.volatile)?;
         Ok(self.directory)
     }
 }
@@ -107,12 +113,7 @@ impl AccountsDB {
         self.persisted.flush(true)?;
         // Keep the clone on the AccountsDB filesystem to preserve copy-on-write.
         clonetree::clone_tree(src, &dst, &Default::default()).map_err(Box::new)?;
-        // SCC counts entries by scanning buckets; capture in one pass instead.
-        let mut volatile = Vec::new();
-        self.volatile.accounts.iter_sync(|key, account| {
-            volatile.push((*key, account.clone()));
-            true
-        });
+        let volatile = self.volatile.capture();
         Ok(Snapshot { directory: dst, volatile })
     }
 
@@ -126,9 +127,7 @@ impl AccountsDB {
             Some(dst) => dst.join(VOLATILE_DB_FILE),
             None => Self::directory(&self.root).join(VOLATILE_DB_FILE),
         };
-        dump_volatile(path, |writer| {
-            bincode::serialize_into(writer, &self.volatile.accounts)
-        })
+        dump_volatile(path, &self.volatile.capture())
     }
 
     /// Saves or restores the active database tree and returns its destination.
@@ -151,14 +150,29 @@ impl AccountsDB {
     }
 }
 
-fn dump_volatile(
-    path: PathBuf,
-    serialize: impl FnOnce(&mut BufWriter<File>) -> bincode::Result<()>,
-) -> SnapshotResult<()> {
+/// Decodes the snapshot one account at a time without allocating from the encoded count.
+pub(crate) fn read_volatile(
+    path: &Path,
+    mut insert: impl FnMut(Pubkey, OwnedAccount),
+) -> crate::Result<()> {
+    let file = File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| wincode::ReadError::PointerSizedReadError)?;
+    let mut reader = LimitReader::new(BufReader::new(file), len);
+    let count: u64 = deserialize_from(&mut reader, VOLATILE_CODEC)?;
+    for _ in 0..count {
+        let (key, account) = deserialize_from(&mut reader, VOLATILE_CODEC)?;
+        insert(key, account);
+    }
+    Ok(())
+}
+
+fn dump_volatile(path: PathBuf, volatile: &[(Pubkey, OwnedAccount)]) -> SnapshotResult<()> {
     let _timer = metrics::time(Operation::Dump);
     let db = File::options().create(true).truncate(true).write(true).open(path)?;
     let mut buffered = BufWriter::with_capacity(4 * MB, db);
-    serialize(&mut buffered)?;
+    // Preserve the original bincode map layout: a u64 count followed by key/value pairs.
+    wincode::config::serialize_into(&mut buffered, volatile, VOLATILE_CODEC)?;
     let db = buffered.into_inner().map_err(|e| e.into_error())?;
     db.sync_data().map_err(Into::into)
 }

@@ -1,6 +1,6 @@
 use {
     crate::{
-        IndexOfAccount, MAX_ACCOUNT_DATA_LEN, MAX_ACCOUNTS_PER_TRANSACTION, MAX_CPI_TRACE_LENGTH,
+        IndexOfAccount, MAX_ACCOUNTS_PER_TRANSACTION, MAX_CPI_TRACE_LENGTH,
         instruction::{InstructionContext, InstructionFrame},
         instruction_accounts::InstructionAccount,
         transaction_accounts::{KeyedAccountSharedData, TransactionAccounts},
@@ -10,13 +10,54 @@ use {
         vm_slice::VmSlice,
     },
     solana_account::{AccountSharedData, ReadableAccount, WritableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_instructions_sysvar as instructions,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_sbpf::memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
     std::{borrow::Cow, cell::Cell, rc::Rc},
 };
+
+/// Remaining compute units for the current transaction.
+#[derive(Debug)]
+pub struct ComputeMeter(Cell<u64>);
+
+impl ComputeMeter {
+    /// Consume compute units
+    pub fn consume_unchecked(&self, amount: u64) {
+        let compute_meter = self.0.get();
+        self.0.set(compute_meter.saturating_sub(amount));
+    }
+
+    /// Consume compute units and check for ComputationalBudgetExceeded
+    pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let compute_meter = self.0.get();
+        let exceeded = compute_meter < amount;
+        self.0.set(compute_meter.saturating_sub(amount));
+        if exceeded {
+            return Err(Box::new(InstructionError::ComputationalBudgetExceeded));
+        }
+        Ok(())
+    }
+
+    /// Set compute units
+    ///
+    /// Only use for tests and benchmarks
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn mock_set_remaining(&self, remaining: u64) {
+        self.0.set(remaining);
+    }
+
+    /// Returns the remaining compute units
+    pub fn get_remaining(&self) -> u64 {
+        self.0.get()
+    }
+
+    /// Construct from compute units
+    pub fn new(remaining: u64) -> Self {
+        Self(Cell::new(remaining))
+    }
+}
 
 /// Used only in fn `take_instruction_trace` for deconstructing TransactionContext
 pub type InstructionTrace<'ix_data> = (
@@ -53,6 +94,8 @@ struct TransactionFrame {
 #[derive(Debug)]
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 pub struct TransactionContext<'ix_data> {
+    /// Compute units shared by the VM and native syscalls.
+    pub compute_meter: ComputeMeter,
     pub(crate) accounts: Rc<TransactionAccounts>,
     instruction_stack_capacity: usize,
     instruction_trace_capacity: usize,
@@ -95,6 +138,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
         };
 
         Self {
+            compute_meter: ComputeMeter::new(0),
             accounts: Rc::new(TransactionAccounts::new(transaction_accounts)),
             instruction_stack_capacity,
             instruction_trace_capacity,
@@ -478,43 +522,36 @@ impl<'ix_data> TransactionContext<'ix_data> {
                     return;
                 };
                 let requested_length =
-                    vm_addr.saturating_add(len).saturating_sub(region.vm_addr) as usize;
+                    vm_addr.saturating_add(len).saturating_sub(region.vm_addr_range().start)
+                        as usize;
                 if requested_length > address_space_reserved_for_account as usize {
                     // Requested access goes further than the account region.
                     return;
                 }
 
-                // The four calls below can't really fail. If they fail because of a bug,
-                // whatever is writing will trigger an EbpfError::AccessViolation like
-                // if the region was readonly, and the transaction will fail gracefully.
                 let Ok(mut account) = accounts.try_borrow_mut(index_in_transaction) else {
-                    debug_assert!(false);
                     return;
                 };
-                if accounts.touch(index_in_transaction).is_err() {
-                    debug_assert!(false);
+                let old_len = account.data().len();
+                let grows = requested_length > region.len();
+                if grows
+                    && (account.is(AccountMode::Magic)
+                        || accounts.can_data_be_resized(old_len, requested_length).is_err())
+                {
                     return;
                 }
-
-                if requested_length > region.len as usize {
-                    let old_len = account.data().len();
-                    let new_len = requested_length;
-                    if new_len > MAX_ACCOUNT_DATA_LEN as usize
-                        || accounts.can_data_be_resized(old_len, new_len).is_err()
-                        || account.is(AccountMode::Magic)
-                    {
-                        return;
-                    }
-                    if accounts.update_accounts_resize_delta(old_len, new_len).is_err() {
-                        return;
-                    }
-                    account.resize(new_len, 0);
+                if accounts.touch(index_in_transaction).is_err() {
+                    return;
+                }
+                if grows {
+                    accounts.update_accounts_resize_delta(old_len, requested_length);
+                    account.resize(requested_length, 0);
                 }
 
+                // The transaction keeps the backing account alive, and this region is
+                // the sole writable mapping to it while this instruction executes.
                 let data = account.data_as_mut_slice();
-                region.host_addr = data.as_mut_ptr() as u64;
-                region.len = data.len() as u64;
-                region.writable = true;
+                unsafe { region.redirect(&raw mut data[..]) };
             },
         )
     }

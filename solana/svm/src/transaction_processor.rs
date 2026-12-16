@@ -10,7 +10,6 @@ use {
             CheckedTransactionDetails, LoadedTransaction, TransactionLoadResult,
             ValidatedTransactionDetails, load_transaction,
         },
-        message_processor::process_message,
         program_loader::load_program,
         transaction_account_state_info::TransactionAccountStateInfo,
         transaction_balances::{BalanceCollectionRoutines, BalanceCollector},
@@ -345,12 +344,9 @@ impl TransactionBatchProcessor {
             self.execution_cost,
         );
 
-        let process_result = process_message(
-            tx,
-            &loaded_transaction.program_indices,
-            &mut invoke_context,
-            &mut executed_units,
-        );
+        let process_result = invoke_context
+            .process_message(tx, &mut executed_units)
+            .map_err(|(index, error)| TransactionError::InstructionError(index, error));
 
         drop(invoke_context);
 
@@ -473,7 +469,7 @@ impl TransactionBatchProcessor {
         callbacks: &CB,
     ) {
         self.sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| {
-            if let Some((account, _slot)) = callbacks.get_account_shared_data(pubkey) {
+            if let Some(account) = callbacks.get_account_shared_data(pubkey) {
                 set_sysvar(account.data());
             }
         });
@@ -505,7 +501,7 @@ mod tests {
         solana_rent::Rent,
         solana_sdk_ids::{bpf_loader, sysvar},
         solana_signature::Signature,
-        solana_svm_callback::{AccountState, InvokeContextCallback},
+        solana_svm_callback::{AccountLoadCallback, InvokeContextCallback},
         solana_transaction::sanitized::SanitizedTransaction,
         solana_transaction_context::transaction::TransactionContext,
         std::collections::HashMap,
@@ -518,38 +514,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockBankCallback {
         account_shared_data: Arc<RwLock<HashMap<Pubkey, AccountSharedData>>>,
-        #[allow(clippy::type_complexity)]
-        inspected_accounts:
-            Arc<RwLock<HashMap<Pubkey, Vec<(Option<AccountSharedData>, /* is_writable */ bool)>>>>,
     }
 
     impl InvokeContextCallback for MockBankCallback {}
 
-    impl TransactionProcessingCallback for MockBankCallback {
-        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
-            self.account_shared_data
-                .read()
-                .unwrap()
-                .get(pubkey)
-                .map(|account| (account.clone(), 0))
-        }
+    impl TransactionProcessingCallback for MockBankCallback {}
 
-        fn inspect_account(
-            &self,
-            address: &Pubkey,
-            account_state: AccountState,
-            is_writable: bool,
-        ) {
-            let account = match account_state {
-                AccountState::Dead => None,
-                AccountState::Alive(account) => Some(account.clone()),
-            };
-            self.inspected_accounts
-                .write()
-                .unwrap()
-                .entry(*address)
-                .or_default()
-                .push((account, is_writable));
+    impl AccountLoadCallback for MockBankCallback {
+        fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
+            self.account_shared_data.read().unwrap().get(pubkey).cloned()
         }
     }
 
@@ -712,7 +685,6 @@ mod tests {
 
         let loaded_transaction = LoadedTransaction {
             accounts: vec![(Pubkey::new_unique(), AccountSharedData::default())],
-            program_indices: vec![0],
             fee_details: FeeDetails::default(),
             compute_budget: SVMTransactionExecutionBudget::default(),
             loaded_accounts_data_size: 32,
@@ -803,7 +775,7 @@ mod tests {
             leader_schedule_epoch: 4,
             unix_timestamp: 5,
         };
-        let clock_account = create_account_shared_data_for_test(&clock);
+        let clock_account = create_account_shared_data_for_test(&clock, solana_clock::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -811,7 +783,8 @@ mod tests {
             .insert(sysvar::clock::id(), clock_account);
 
         let epoch_schedule = EpochSchedule::custom(64, 2, true);
-        let epoch_schedule_account = create_account_shared_data_for_test(&epoch_schedule);
+        let epoch_schedule_account =
+            create_account_shared_data_for_test(&epoch_schedule, solana_epoch_schedule::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -821,7 +794,7 @@ mod tests {
         let fees = Fees {
             fee_calculator: FeeCalculator { lamports_per_signature: 123 },
         };
-        let fees_account = create_account_shared_data_for_test(&fees);
+        let fees_account = create_account_shared_data_for_test(&fees, solana_sysvar::fees::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -829,7 +802,7 @@ mod tests {
             .insert(sysvar::fees::id(), fees_account);
 
         let rent = Rent::default();
-        let rent_account = create_account_shared_data_for_test(&rent);
+        let rent_account = create_account_shared_data_for_test(&rent, solana_rent::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -866,7 +839,7 @@ mod tests {
             leader_schedule_epoch: 4,
             unix_timestamp: 5,
         };
-        let clock_account = create_account_shared_data_for_test(&clock);
+        let clock_account = create_account_shared_data_for_test(&clock, solana_clock::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -874,7 +847,8 @@ mod tests {
             .insert(sysvar::clock::id(), clock_account);
 
         let epoch_schedule = EpochSchedule::custom(64, 2, true);
-        let epoch_schedule_account = create_account_shared_data_for_test(&epoch_schedule);
+        let epoch_schedule_account =
+            create_account_shared_data_for_test(&epoch_schedule, solana_epoch_schedule::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -884,7 +858,7 @@ mod tests {
         let fees = Fees {
             fee_calculator: FeeCalculator { lamports_per_signature: 123 },
         };
-        let fees_account = create_account_shared_data_for_test(&fees);
+        let fees_account = create_account_shared_data_for_test(&fees, solana_sysvar::fees::SIZE);
         mock_bank
             .account_shared_data
             .write()
@@ -892,7 +866,7 @@ mod tests {
             .insert(sysvar::fees::id(), fees_account);
 
         let rent = Rent::default();
-        let rent_account = create_account_shared_data_for_test(&rent);
+        let rent_account = create_account_shared_data_for_test(&rent, solana_rent::SIZE);
         mock_bank
             .account_shared_data
             .write()

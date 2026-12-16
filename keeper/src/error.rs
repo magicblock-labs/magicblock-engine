@@ -7,6 +7,7 @@ use derive_more::From;
 use flume::SendError;
 use ledger::{LedgerError, LedgerRequestError, request::ReadRequest, schema::Event};
 use nucleus::shutdown::Service;
+use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
 
 use crate::feed;
@@ -44,6 +45,12 @@ pub enum KeeperError {
     /// A sysvar required by persisted non-genesis state is missing.
     #[error("missing required sysvar: {0}")]
     MissingSysvar(Pubkey),
+    /// A persisted sysvar could not be decoded.
+    #[error("could not decode sysvar {0}")]
+    DecodeSysvar(Pubkey, #[source] wincode::ReadError),
+    /// A sysvar update could not be written to the account.
+    #[error("could not write sysvar {0}")]
+    WriteSysvar(Pubkey, #[source] InstructionError),
     /// Reconstructed state does not match the authenticated upstream seal.
     #[error("reconstructed state does not match superblock {0}")]
     SealMismatch(u64),

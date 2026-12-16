@@ -160,6 +160,7 @@ impl TransactionExecutor {
     /// Executes and commits one transaction, caching its result. Replay omits
     /// ledger appends and live notifications.
     fn process(&mut self, request: ExecutionRequest) -> Result<()> {
+        let _timer = metrics::executor_timer();
         let ExecutionRequest { transaction: txn, response } = request;
         let accounts = self.state.accounts();
         // SAFETY: the sequencer cannot acknowledge compaction until this

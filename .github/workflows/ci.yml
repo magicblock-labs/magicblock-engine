@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  AGAVE_VERSION: v4.2.2
+  SBF_BUILD_VERSION: 4.5.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -56,21 +56,15 @@ jobs:
 
       - name: Cache Solana SBF tools
         if: matrix.sbf
-        id: cache-solana
         uses: actions/cache@v4
         with:
           path: |
-            ~/.local/share/solana
             ~/.cache/solana
-          key: solana-sbf-${{ runner.os }}-${{ runner.arch }}-${{ env.AGAVE_VERSION }}
+          key: solana-sbf-${{ runner.os }}-${{ runner.arch }}-${{ env.SBF_BUILD_VERSION }}
 
-      - name: Install Solana CLI
-        if: matrix.sbf && steps.cache-solana.outputs.cache-hit != 'true'
-        run: sh -c "$(curl -sSfL https://release.anza.xyz/$AGAVE_VERSION/install)"
-
-      - name: Add Solana CLI to PATH
+      - name: Install SBF build tools
         if: matrix.sbf
-        run: echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+        run: cargo install cargo-build-sbf --locked --version "=${SBF_BUILD_VERSION}"
 
       - name: Install cargo-nextest
         if: matrix.nextest

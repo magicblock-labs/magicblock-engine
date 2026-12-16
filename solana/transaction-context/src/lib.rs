@@ -37,6 +37,11 @@ static_assertions::const_assert_eq!(
     MAX_ACCOUNT_DATA_LEN,
     solana_system_interface::MAX_PERMITTED_DATA_LENGTH,
 );
+#[cfg(all(test, feature = "wincode"))]
+const _: () = assert!(matches!(
+    <solana_account::WincodeConfig as wincode::config::ConfigCore>::PREALLOCATION_SIZE_LIMIT,
+    Some(limit) if limit as u64 == MAX_ACCOUNT_DATA_LEN,
+));
 #[cfg(test)]
 static_assertions::const_assert_eq!(
     MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION,

@@ -12,6 +12,7 @@ wincode = { workspace = true }
 
 solana-account = { workspace = true, features = ["wincode"] }
 solana-instruction = { workspace = true, features = ["wincode"] }
+solana-instruction-error = { workspace = true }
 solana-pubkey = { workspace = true }
 
 [lints]

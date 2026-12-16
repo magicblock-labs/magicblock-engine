@@ -9,10 +9,11 @@ use {
         stable_log,
         sysvar_cache::SysvarCache,
     },
-    solana_account::{AccountSharedData, create_account_shared_data_for_test},
+    solana_account::{AccountSharedData, state_traits::StateMutWincode},
     solana_epoch_schedule::EpochSchedule,
     solana_hash::Hash,
-    solana_instruction::{AccountMeta, Instruction, error::InstructionError},
+    solana_instruction::{AccountMeta, Instruction},
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_sbpf::{
         ebpf::MM_HEAP_START,
@@ -33,14 +34,16 @@ use {
     solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage},
     solana_svm_type_overrides::sync::Arc,
     solana_transaction_context::{
-        IndexOfAccount, MAX_ACCOUNTS_PER_TRANSACTION, instruction::InstructionContext,
-        instruction_accounts::InstructionAccount, transaction::TransactionContext,
+        IndexOfAccount, MAX_ACCOUNTS_PER_TRANSACTION,
+        instruction::InstructionContext,
+        instruction_accounts::InstructionAccount,
+        transaction::{ComputeMeter, TransactionContext},
         transaction_accounts::KeyedAccountSharedData,
     },
     std::{
         alloc::Layout,
         borrow::Cow,
-        cell::{Cell, RefCell},
+        cell::RefCell,
         fmt::{self, Debug},
         ptr::NonNull,
         rc::Rc,
@@ -97,12 +100,11 @@ impl ContextObject for InvokeContext<'_, '_> {
     fn consume(&mut self, amount: u64) {
         // 1 to 1 instruction to compute unit mapping
         // ignore overflow, Ebpf will bail if exceeded
-        let compute_meter = self.compute_meter.0.get();
-        self.compute_meter.0.set(compute_meter.saturating_sub(amount));
+        self.transaction_context.compute_meter.consume_unchecked(amount);
     }
 
     fn get_remaining(&self) -> u64 {
-        self.compute_meter.0.get()
+        self.transaction_context.compute_meter.get_remaining()
     }
 
     fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping> {
@@ -174,33 +176,8 @@ impl<'a> EnvironmentConfig<'a> {
     }
 
     /// Get cached sysvars.
-    pub fn sysvar_cache(&self) -> &SysvarCache {
+    pub fn sysvar_cache(&self) -> &'a SysvarCache {
         self.sysvar_cache
-    }
-}
-
-pub struct SyscallContext {
-    pub allocator: BpfAllocator,
-    pub accounts_metadata: Vec<SerializedAccountMetadata>,
-}
-
-pub struct ComputeMeter(Cell<u64>);
-
-impl ComputeMeter {
-    /// Consume compute units.
-    pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
-        let compute_meter = self.0.get();
-        let exceeded = compute_meter < amount;
-        self.0.set(compute_meter.saturating_sub(amount));
-        if exceeded {
-            return Err(Box::new(InstructionError::ComputationalBudgetExceeded));
-        }
-        Ok(())
-    }
-
-    /// Set compute units. Only use for tests and benchmarks.
-    pub fn mock_set_remaining(&self, remaining: u64) {
-        self.0.set(remaining);
     }
 }
 
@@ -216,14 +193,10 @@ pub struct InvokeContext<'a, 'ix_data> {
     compute_budget: SVMTransactionExecutionBudget,
     /// The compute cost for the current invocation.
     execution_cost: SVMTransactionExecutionCost,
-    /// Instruction compute meter, for tracking compute units consumed against
-    /// the designated compute budget during program execution.
-    pub compute_meter: ComputeMeter,
     log_collector: Option<Rc<RefCell<LogCollector>>>,
     /// Latest measurement not yet accumulated in [ExecuteDetailsTimings::execute_us]
     pub execute_time: Option<Measure>,
     pub timings: ExecuteDetailsTimings,
-    pub syscall_context: Vec<Option<SyscallContext>>,
     pub memory_contexts: MemoryContexts,
     /// Pairs of index in TX instruction trace and VM register trace
     register_traces: Vec<(usize, Vec<[u64; 12]>)>,
@@ -248,6 +221,7 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
         compute_budget: SVMTransactionExecutionBudget,
         execution_cost: SVMTransactionExecutionCost,
     ) -> Self {
+        transaction_context.compute_meter = ComputeMeter::new(compute_budget.compute_unit_limit);
         Self {
             transaction_context,
             program_cache_for_tx_batch,
@@ -255,10 +229,8 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             log_collector,
             compute_budget,
             execution_cost,
-            compute_meter: ComputeMeter(Cell::new(compute_budget.compute_unit_limit)),
             execute_time: None,
             timings: ExecuteDetailsTimings::default(),
-            syscall_context: Vec::new(),
             memory_contexts: MemoryContexts::new(),
             register_traces: Vec::new(),
             native_caller: None,
@@ -293,16 +265,14 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             }
         }
 
-        // A rejected frame must not leave either runtime stack ahead of the transaction.
+        // Do not push a memory frame if the transaction rejects the invocation.
         self.transaction_context.push()?;
-        self.syscall_context.push(None);
         self.memory_contexts.push_placeholder();
         Ok(())
     }
 
     /// Pop a stack frame from the invocation stack
     pub(crate) fn pop(&mut self) -> Result<(), InstructionError> {
-        self.syscall_context.pop();
         self.memory_contexts.pop();
         self.transaction_context.pop()
     }
@@ -550,8 +520,47 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
         Ok(())
     }
 
-    /// Helper to prepare for process_instruction()/process_precompile() when the instruction is
-    /// a top level one
+    /// Process each top-level instruction in a message.
+    ///
+    /// Reports the top-level instruction index with any execution error.
+    pub fn process_message(
+        &mut self,
+        message: &'ix_data impl SVMMessage,
+        accumulated_consumed_units: &mut u64,
+    ) -> Result<(), (u8, InstructionError)> {
+        // Prepare one instruction at a time: Engine reserves trace space for
+        // the remaining top-level instructions rather than prebuilding them.
+        for (top_level_instruction_index, (program_id, instruction)) in
+            message.program_instructions_iter().enumerate()
+        {
+            self.prepare_next_top_level_instruction(
+                message,
+                &instruction,
+                instruction.program_id_index.into(),
+                instruction.data,
+            )
+            .map_err(|err| (top_level_instruction_index as u8, err))?;
+
+            let mut compute_units_consumed = 0;
+            let result = if self.is_precompile(program_id) {
+                self.process_precompile(
+                    program_id,
+                    instruction.data,
+                    message.instructions_iter().map(|ix| ix.data),
+                )
+            } else {
+                self.process_instruction(&mut compute_units_consumed)
+            };
+
+            *accumulated_consumed_units =
+                accumulated_consumed_units.saturating_add(compute_units_consumed);
+
+            result.map_err(|err| (top_level_instruction_index as u8, err))?;
+        }
+        Ok(())
+    }
+
+    /// Prepare the next top-level instruction for execution.
     pub fn prepare_next_top_level_instruction(
         &mut self,
         message: &impl SVMMessage,
@@ -661,10 +670,6 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
                 self.transaction_context.set_return_data(program_id, Vec::new())?;
                 let logger = self.get_log_collector();
                 stable_log::program_invoke(&logger, &program_id, self.get_stack_height());
-                self.set_syscall_context(SyscallContext {
-                    allocator: BpfAllocator::new(0),
-                    accounts_metadata: Vec::new(),
-                })?;
                 self.memory_contexts.set_memory_context_abi_v1(MemoryContext::new(
                     BpfAllocator::new(0),
                     Vec::new(),
@@ -715,17 +720,19 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
                 self.transaction_context.set_return_data(program_id, Vec::new())?;
                 let logger = self.get_log_collector();
                 stable_log::program_invoke(&logger, &program_id, self.get_stack_height());
-                let result = crate::vm::execute(program, self).map_err(|error| {
-                    error
-                        .downcast_ref::<InstructionError>()
-                        .cloned()
-                        .unwrap_or(InstructionError::ProgramFailedToComplete)
-                });
-                match &result {
-                    Ok(()) => stable_log::program_success(&logger, &program_id),
-                    Err(error) => stable_log::program_failure(&logger, &program_id, error),
+                match crate::vm::execute(program, self) {
+                    Ok(()) => {
+                        stable_log::program_success(&logger, &program_id);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        stable_log::program_failure(&logger, &program_id, &error);
+                        Err(error
+                            .downcast_ref::<InstructionError>()
+                            .cloned()
+                            .unwrap_or(InstructionError::ProgramFailedToComplete))
+                    }
                 }
-                result
             }
             _ => Err(InstructionError::UnsupportedProgramId),
         };
@@ -750,14 +757,15 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
 
     /// Consume compute units
     pub fn consume_checked(&self, amount: u64) -> Result<(), Box<dyn std::error::Error>> {
-        self.compute_meter.consume_checked(amount)
+        self.transaction_context.compute_meter.consume_checked(amount)
     }
 
     /// Set compute units
     ///
     /// Only use for tests and benchmarks
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn mock_set_remaining(&self, remaining: u64) {
-        self.compute_meter.mock_set_remaining(remaining);
+        self.transaction_context.compute_meter.mock_set_remaining(remaining);
     }
 
     /// Get this invocation's compute budget
@@ -811,32 +819,6 @@ impl<'a, 'ix_data> InvokeContext<'a, 'ix_data> {
             })
             .map(|owner_key| owner_key != bpf_loader_deprecated::id())
             .unwrap_or(true)
-    }
-
-    // Set this instruction syscall context
-    pub fn set_syscall_context(
-        &mut self,
-        syscall_context: SyscallContext,
-    ) -> Result<(), InstructionError> {
-        *self.syscall_context.last_mut().ok_or(InstructionError::CallDepth)? =
-            Some(syscall_context);
-        Ok(())
-    }
-
-    // Get this instruction's SyscallContext
-    pub fn get_syscall_context(&self) -> Result<&SyscallContext, InstructionError> {
-        self.syscall_context
-            .last()
-            .and_then(std::option::Option::as_ref)
-            .ok_or(InstructionError::CallDepth)
-    }
-
-    // Get this instruction's SyscallContext
-    pub fn get_syscall_context_mut(&mut self) -> Result<&mut SyscallContext, InstructionError> {
-        self.syscall_context
-            .last_mut()
-            .and_then(|syscall_context| syscall_context.as_mut())
-            .ok_or(InstructionError::CallDepth)
     }
 
     /// Insert a VM register trace
@@ -902,9 +884,7 @@ macro_rules! with_mock_invoke_context_with_feature_set {
         struct MockInvokeContextCallback {}
         impl InvokeContextCallback for MockInvokeContextCallback {}
 
-        let compute_budget = SVMTransactionExecutionBudget::new_with_defaults(
-            $feature_set.raise_cpi_nesting_limit_to_8,
-        );
+        let compute_budget = SVMTransactionExecutionBudget::default();
         let mut $transaction_context = TransactionContext::new(
             $transaction_accounts,
             Rent::default(),
@@ -936,9 +916,7 @@ macro_rules! with_mock_invoke_context_with_feature_set {
             environment_config,
             Some(LogCollector::new_ref()),
             compute_budget,
-            SVMTransactionExecutionCost::new_with_defaults(
-                $feature_set.increase_cpi_account_info_limit,
-            ),
+            SVMTransactionExecutionCost::default(),
         );
     };
     (
@@ -1033,7 +1011,13 @@ pub fn mock_process_instruction_with_feature_set<
         if !transaction_accounts.iter().any(|(key, _)| *key == sysvar::epoch_schedule::id()) {
             transaction_accounts.push((
                 sysvar::epoch_schedule::id(),
-                create_account_shared_data_for_test(&EpochSchedule::default()),
+                AccountSharedData::new_data_with_space(
+                    1,
+                    &EpochSchedule::default(),
+                    solana_epoch_schedule::SIZE,
+                    &sysvar::ID,
+                )
+                .unwrap(),
             ));
             true
         } else {
@@ -1255,17 +1239,13 @@ mod tests {
         }
     );
 
-    #[test_case(false; "SIMD-0268 disabled")]
-    #[test_case(true; "SIMD-0268 enabled")]
-    fn test_instruction_stack_height(simd_0268_active: bool) {
-        let one_more_than_max_depth =
-            SVMTransactionExecutionBudget::new_with_defaults(simd_0268_active)
-                .max_instruction_stack_depth
-                .saturating_add(1);
+    #[test]
+    fn test_instruction_stack_height() {
+        const ONE_MORE_THAN_MAX_DEPTH: usize = 10;
         let mut invoke_stack = vec![];
         let mut transaction_accounts = vec![];
         let mut instruction_accounts = vec![];
-        for index in 0..one_more_than_max_depth {
+        for index in 0..ONE_MORE_THAN_MAX_DEPTH {
             invoke_stack.push(solana_pubkey::new_rand());
             transaction_accounts.push((
                 solana_pubkey::new_rand(),
@@ -1296,7 +1276,7 @@ mod tests {
             invoke_context
                 .transaction_context
                 .configure_top_level_instruction_for_tests(
-                    one_more_than_max_depth.saturating_add(depth_reached) as IndexOfAccount,
+                    ONE_MORE_THAN_MAX_DEPTH.saturating_add(depth_reached) as IndexOfAccount,
                     instruction_accounts.clone(),
                     vec![],
                 )
@@ -1306,8 +1286,7 @@ mod tests {
             }
             depth_reached = depth_reached.saturating_add(1);
         }
-        assert_ne!(depth_reached, 0);
-        assert!(depth_reached < one_more_than_max_depth);
+        assert_eq!(depth_reached, 9);
     }
 
     #[test]

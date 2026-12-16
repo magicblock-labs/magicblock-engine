@@ -1,5 +1,5 @@
 use {
-    crate::invoke_context::BpfAllocator, solana_instruction::error::InstructionError,
+    crate::invoke_context::BpfAllocator, solana_instruction_error::InstructionError,
     solana_sbpf::memory_region::MemoryMapping,
 };
 
@@ -33,18 +33,19 @@ impl MemoryContexts {
         }
     }
 
-    pub fn memory_mapping(&self) -> Result<&MemoryMapping, InstructionError> {
+    pub fn memory_context_abi_v1(&self) -> Result<&MemoryContext, InstructionError> {
         match self.contexts.last().ok_or(InstructionError::CallDepth)? {
-            MemoryContextType::ABIv1(context) => Ok(&context.memory_mapping),
+            MemoryContextType::ABIv1(context) => Ok(context),
             MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
         }
     }
 
+    pub fn memory_mapping(&self) -> Result<&MemoryMapping, InstructionError> {
+        Ok(&self.memory_context_abi_v1()?.memory_mapping)
+    }
+
     pub fn memory_mapping_mut(&mut self) -> Result<&mut MemoryMapping, InstructionError> {
-        match self.contexts.last_mut().ok_or(InstructionError::CallDepth)? {
-            MemoryContextType::ABIv1(context) => Ok(&mut context.memory_mapping),
-            MemoryContextType::Placeholder => Err(InstructionError::ProgramEnvironmentSetupFailure),
-        }
+        Ok(&mut self.memory_context_mut_abi_v1()?.memory_mapping)
     }
 
     pub fn push_placeholder(&mut self) {

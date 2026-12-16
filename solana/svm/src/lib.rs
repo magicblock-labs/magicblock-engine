@@ -5,7 +5,8 @@
 
 mod access_permissions;
 pub mod account_loader;
-pub mod message_processor;
+#[cfg(test)]
+mod message_processor_tests;
 pub mod program_loader;
 pub mod rent_calculator;
 pub mod transaction_account_state_info;
