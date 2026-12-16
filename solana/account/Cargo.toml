@@ -11,7 +11,7 @@ repository = { workspace = true }
 version = "5.1.1"
 
 [features]
-bincode = ["dep:bincode", "dep:solana-sysvar", "serde"]
+bincode = ["dep:bincode", "serde"]
 serde = [
     "bitflags/serde",
     "dep:serde",
@@ -33,12 +33,12 @@ solana-clock = { workspace = true }
 solana-instruction-error = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
-solana-sysvar = { workspace = true, features = ["serde"], optional = true }
 thiserror = { workspace = true }
 wincode = { workspace = true, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 solana-account = { path = ".", features = ["testkit"] }
+solana-clock = { workspace = true, features = ["serde"] }
 solana-pubkey = { workspace = true, features = ["std"] }
 
 [lints]

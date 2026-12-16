@@ -3406,7 +3406,6 @@ dependencies = [
  "solana-instruction-error 3.1.0",
  "solana-pubkey",
  "solana-sdk-ids",
- "solana-sysvar",
  "thiserror 2.0.21",
  "wincode",
 ]
@@ -4382,7 +4381,6 @@ dependencies = [
  "solana-program-runtime",
  "solana-pubkey",
  "solana-rent",
- "solana-sbpf",
  "solana-sdk-ids",
  "solana-signature",
  "solana-signer",
@@ -4623,11 +4621,9 @@ dependencies = [
 name = "solana-transaction-context"
 version = "4.5.0"
 dependencies = [
- "bincode",
  "serde",
  "solana-account",
  "solana-account-info",
- "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-instructions-sysvar",
  "solana-program-entrypoint",
