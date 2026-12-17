@@ -6,10 +6,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache--2.0-6d4bd6" alt="License Apache-2.0">
-  <img src="https://img.shields.io/badge/rust-1.96.1-orange?logo=rust" alt="Rust 1.96.1">
+  <img src="https://img.shields.io/badge/rust-1.99.1-orange?logo=rust" alt="Rust 1.99.1">
   <img src="https://img.shields.io/badge/edition-2024-blue" alt="Edition 2024">
   <img src="https://img.shields.io/badge/Solana-SVM-14F195?logo=solana&logoColor=white" alt="Solana SVM">
-  <img src="https://img.shields.io/badge/version-0.30.0-lightgrey" alt="Version 0.30.0">
+  <img src="https://img.shields.io/badge/version-0.30.1-lightgrey" alt="Version 0.30.1">
 </p>
 
 <p align="center">
