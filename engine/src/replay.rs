@@ -74,9 +74,7 @@ impl Engine {
         let read_result = response.recv_timeout().await.map_err(ReplayError::from)?;
         read_result.map_err(ReplayError::from)?;
 
-        // Queueing is not execution: drain before flushing or checking the counters.
-        drop(engine.barrier().await?);
-        engine.sync()?;
+        let _guard = engine.barrier().await?;
         let accountsdb = engine.accounts().transactions();
         let ledger = engine.ledger().transactions();
         if accountsdb != ledger {
@@ -86,6 +84,7 @@ impl Engine {
             );
             return Err(ReplayError::StateMismatch.into());
         }
+        engine.sync()?;
         Ok(())
     }
 
@@ -103,15 +102,21 @@ impl Engine {
             }
             DecodedBlockstoreEntry::Superblock(expected) => {
                 let _guard = self.barrier().await?;
-                let previous_id = self.superblocks().sealed().id;
-                self.accounts().set_superblock(expected.id);
-                self.sync()?;
-                let observed = self.superblocks().sealed();
-                if observed != *expected {
-                    error!(?observed, ?expected, "state mismatch; aborting replay");
-                    // Don't leave AccountsDB pointing to a seal we couldn't reproduce.
-                    self.accounts().set_superblock(previous_id);
-                    self.sync()?;
+                let accounts = self.accounts();
+                let previous_id = accounts.superblock();
+                accounts.set_superblock(expected.id);
+                // Only the final sync publishes a checksum for startup to trust.
+                // SAFETY: the barrier excludes account writes and metadata updates.
+                let checksum = unsafe { accounts.compute_checksum() }.map_err(KeeperError::from)?;
+                let transactions = accounts.transactions();
+                if checksum != expected.checksum || transactions != expected.transactions {
+                    accounts.set_superblock(previous_id);
+                    error!(
+                        checksum,
+                        transactions,
+                        ?expected,
+                        "state mismatch; aborting replay"
+                    );
                     return Err(ReplayError::StateMismatch.into());
                 }
             }

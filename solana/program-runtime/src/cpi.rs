@@ -247,9 +247,9 @@ pub struct CallerAccount<'a> {
     //
     // Empty when account data is directly mapped.
     pub serialized_data: &'a mut [u8],
-    // Given the corresponding input AccountInfo::data, vm_data_addr points to
-    // the pointer field and ref_to_len_in_vm points to the length field.
+    // Guest address of the mapped account data.
     pub vm_data_addr: u64,
+    // Data length as seen by the caller.
     pub ref_to_len_in_vm: &'a mut u64,
 }
 
@@ -1110,10 +1110,10 @@ fn update_caller_account(
     }
 
     if prev_len != post_len {
-        // this is the len field in the AccountInfo::data slice
+        // Rust and C account infos keep a separate length. invoke_signed_v2
+        // uses the serialized length immediately before the data for both writes.
         *caller_account.ref_to_len_in_vm = post_len as u64;
 
-        // this is the len field in the serialized parameters
         let serialized_len_ptr = translate_type_mut_for_cpi::<u64>(
             memory_mapping,
             caller_account.vm_data_addr.saturating_sub(size_of::<u64>() as u64),

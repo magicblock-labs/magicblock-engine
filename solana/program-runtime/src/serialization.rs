@@ -1589,45 +1589,30 @@ mod tests {
         }
         .unwrap();
 
-        // Reading readonly account is allowed
-        memory_mapping.load_first_attempt::<u32>(account_start_offsets[0]).unwrap();
+        let map_load = |mapping: &mut MemoryMapping, address| {
+            mapping.map_with_access_violation_handler(AccessType::Load, address, 4)
+        };
+        map_load(&mut memory_mapping, account_start_offsets[0]).unwrap();
+        map_load(&mut memory_mapping, account_start_offsets[1]).unwrap();
 
-        // Reading writable account is allowed
-        memory_mapping.load_first_attempt::<u32>(account_start_offsets[1]).unwrap();
-
-        // Reading beyond readonly accounts current size is denied
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[0] + 4)
-            .unwrap_err();
-
-        // Writing to readonly account is denied
+        // Readonly accounts deny writes and reads past the end.
+        map_load(&mut memory_mapping, account_start_offsets[0] + 4).unwrap_err();
         write_vm(&mut memory_mapping, account_start_offsets[0], &[0; 4]).unwrap_err();
 
-        // Writing to shared writable account makes it unique (CoW logic.)
-        // It has been previously been made non-unique at the beginning of
-        // the test through a clone.
-        let _shared_account_ref = shared_account;
-        assert!(transaction_context.accounts().try_borrow_mut(1).unwrap().is_shared());
+        // The first write makes the shared account unique without resizing it.
+        let accounts = transaction_context.accounts();
+        assert!(accounts.try_borrow(1).unwrap().is_shared());
         write_vm(&mut memory_mapping, account_start_offsets[1], &[0; 4]).unwrap();
-        assert!(!transaction_context.accounts().try_borrow_mut(1).unwrap().is_shared());
-        assert_eq!(
-            transaction_context.accounts().try_borrow(1).unwrap().data().len(),
-            4,
-        );
+        assert!(!accounts.try_borrow(1).unwrap().is_shared());
+        assert_eq!(accounts.try_borrow(1).unwrap().data().len(), 4);
 
-        // Reading beyond writable accounts current size grows is denied
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[1] + 4)
-            .unwrap_err();
+        // A read past the end must not grow a writable account.
+        map_load(&mut memory_mapping, account_start_offsets[1] + 4).unwrap_err();
+        assert_eq!(accounts.try_borrow(1).unwrap().data().len(), 4);
 
-        // Writing beyond writable accounts current size grows it only to the
-        // requested access length.
+        // The same access as a write grows the account only enough to fit.
         write_vm(&mut memory_mapping, account_start_offsets[1] + 4, &[0; 4]).unwrap();
-        assert_eq!(
-            transaction_context.accounts().try_borrow(1).unwrap().data().len(),
-            8,
-        );
-        assert!(transaction_context.accounts().try_borrow(1).unwrap().data().len() < 0x3000);
+        assert_eq!(accounts.try_borrow(1).unwrap().data().len(), 8);
 
         // Writing beyond almost max sized writable accounts current size only grows it
         // to MAX_PERMITTED_DATA_LENGTH
@@ -1644,9 +1629,11 @@ mod tests {
 
         // Accessing the rest of the address space reserved for
         // the almost max sized writable account is denied
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH)
-            .unwrap_err();
+        map_load(
+            &mut memory_mapping,
+            account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH,
+        )
+        .unwrap_err();
         write_vm(
             &mut memory_mapping,
             account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH,
