@@ -28,14 +28,16 @@ use v42_calculator_interface::builder::{Expr as E, transfer};
 // framing instead of relying on one large payload.
 #[tokio::test(flavor = "multi_thread")]
 async fn client_transaction_formats_execute_below_and_above_packet_limit() {
-    const WIDE_ACCOUNTS: usize = 32;
+    const WIDE_OPERANDS: usize = 32;
+    const V1_WIDE_OPERANDS: usize = 96 - 3; // payer, output, and program
     const BATCHED_INSTRUCTIONS: usize = 32;
     const BATCHED_TERMS: usize = 16;
     const FOUR_KIB: usize = 4 * KB;
 
     let te = TestEngine::new().await;
-    let operands: Vec<_> =
-        (0..WIDE_ACCOUNTS).map(|_| store_v42(&te, 1, AccountMode::Delegated)).collect();
+    let operands: Vec<_> = (0..V1_WIDE_OPERANDS)
+        .map(|_| store_v42(&te, 1, AccountMode::Delegated))
+        .collect();
 
     for version in [WireVersion::Legacy, WireVersion::V0, WireVersion::V1] {
         let output = store_v42(&te, 0, AccountMode::Magic);
@@ -49,17 +51,21 @@ async fn client_transaction_formats_execute_below_and_above_packet_limit() {
         te.execute(small).await.expect("small v42 transaction succeeds");
         assert_eq!(load_v42_data(&te, output), Some(42));
 
+        let wide_operands = match version {
+            WireVersion::Legacy | WireVersion::V0 => &operands[..WIDE_OPERANDS],
+            WireVersion::V1 => operands.as_slice(),
+        };
         let output = store_v42(&te, 0, AccountMode::Magic);
         let (_, wide) = sign_versioned_instructions(
             te.signer(),
             version,
-            [v42_sum(output, &operands)],
+            [v42_sum(output, wide_operands)],
             te.blockhash(),
         );
         assert!(wide.len() > PACKET_DATA_SIZE);
         assert!(wide.len() < MAX_STANDARD_TRANSACTION_SIZE);
         te.execute(wide).await.expect("wide v42 transaction succeeds");
-        assert_eq!(load_v42_data(&te, output), Some(WIDE_ACCOUNTS as i64));
+        assert_eq!(load_v42_data(&te, output), Some(wide_operands.len() as i64));
 
         let output = store_v42(&te, 0, AccountMode::Magic);
         let instructions: Vec<_> = (0..BATCHED_INSTRUCTIONS)

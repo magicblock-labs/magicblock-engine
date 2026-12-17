@@ -19,20 +19,20 @@ testkit = []
 nucleus = { workspace = true, features = ["metrics"] }
 
 ahash = { workspace = true }
-bincode = { workspace = true }
 bytemuck = { workspace = true, features = ["derive", "extern_crate_std"] }
 clonetree = { workspace = true }
 derive_more = { workspace = true, features = ["from"] }
 heed = { workspace = true }
 memmap2 = { workspace = true }
 parking_lot = { workspace = true }
-scc = { workspace = true, features = ["serde"] }
+scc = { workspace = true }
 thiserror = { workspace = true }
 thread_local = { workspace = true }
 tracing = { workspace = true }
 twox-hash = { workspace = true, features = ["alloc", "xxhash3_64"] }
+wincode = { workspace = true }
 
-solana-account = { workspace = true, features = ["serde"] }
+solana-account = { workspace = true, features = ["wincode"] }
 solana-pubkey = { workspace = true, features = ["bytemuck"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

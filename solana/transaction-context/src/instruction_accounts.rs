@@ -1,10 +1,12 @@
+#[cfg(feature = "wincode")]
+use solana_account::{WINCODE_CONFIG, WincodeConfig};
 use {
     crate::{
         IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION, transaction::TransactionContext,
         transaction_accounts::AccountRefMut,
     },
     solana_account::{CoWAccount, ReadableAccount, WritableAccount},
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
 };
 
@@ -188,7 +190,7 @@ impl BorrowedInstructionAccount<'_, '_> {
     pub fn set_data_from_slice(&mut self, data: &[u8]) -> Result<(), InstructionError> {
         self.can_data_be_resized(data.len())?;
         self.touch()?;
-        self.update_accounts_resize_delta(data.len())?;
+        self.update_accounts_resize_delta(data.len());
         // Note that we intentionally don't call self.make_data_mut() here.  make_data_mut() will
         // allocate + memcpy the current data if self.account is shared. We don't need the memcpy
         // here tho because account.set_data_from_slice(data) is going to replace the content
@@ -208,7 +210,7 @@ impl BorrowedInstructionAccount<'_, '_> {
             return Ok(());
         }
         self.touch()?;
-        self.update_accounts_resize_delta(new_length)?;
+        self.update_accounts_resize_delta(new_length);
         self.account.resize(new_length, 0);
         Ok(())
     }
@@ -223,7 +225,7 @@ impl BorrowedInstructionAccount<'_, '_> {
         }
 
         self.touch()?;
-        self.update_accounts_resize_delta(new_len)?;
+        self.update_accounts_resize_delta(new_len);
         // Even if extend_from_slice never reduces capacity, still realloc using
         // make_data_mut() if necessary so that we grow the account of the full
         // max realloc length in one go, avoiding smaller reallocations.
@@ -248,23 +250,30 @@ impl BorrowedInstructionAccount<'_, '_> {
         }
     }
 
-    /// Deserializes the account data into a state
-    #[cfg(feature = "bincode")]
-    pub fn get_state<T: serde::de::DeserializeOwned>(&self) -> Result<T, InstructionError> {
-        bincode::deserialize(self.account.data()).map_err(|_| InstructionError::InvalidAccountData)
+    /// Deserializes the account's wincode state.
+    #[cfg(feature = "wincode")]
+    pub fn get_state<T>(&self) -> Result<T, InstructionError>
+    where
+        T: for<'de> wincode::SchemaRead<'de, WincodeConfig, Dst = T>,
+    {
+        wincode::config::deserialize(self.account.data(), WINCODE_CONFIG)
+            .map_err(|_| InstructionError::InvalidAccountData)
     }
 
-    /// Serializes a state into the account data
-    #[cfg(feature = "bincode")]
-    pub fn set_state<T: serde::Serialize>(&mut self, state: &T) -> Result<(), InstructionError> {
+    /// Serializes wincode state while retaining the existing account permissions and buffer.
+    #[cfg(feature = "wincode")]
+    pub fn set_state<T: wincode::SchemaWrite<WincodeConfig, Src = T>>(
+        &mut self,
+        state: &T,
+    ) -> Result<(), InstructionError> {
         let data = self.get_data_mut()?;
-        let serialized_size =
-            bincode::serialized_size(state).map_err(|_| InstructionError::GenericError)?;
-        if serialized_size > data.len() as u64 {
+        let size = wincode::config::serialized_size(state, WINCODE_CONFIG)
+            .map_err(|_| InstructionError::GenericError)?;
+        if size > data.len() as u64 {
             return Err(InstructionError::AccountDataTooSmall);
         }
-        bincode::serialize_into(&mut *data, state).map_err(|_| InstructionError::GenericError)?;
-        Ok(())
+        wincode::config::serialize_into(data, state, WINCODE_CONFIG)
+            .map_err(|_| InstructionError::GenericError)
     }
 
     // Returns whether or the lamports currently in the account is sufficient for rent exemption should the
@@ -380,10 +389,10 @@ impl BorrowedInstructionAccount<'_, '_> {
             .touch(self.instruction_account.index_in_transaction)
     }
 
-    fn update_accounts_resize_delta(&mut self, new_len: usize) -> Result<(), InstructionError> {
+    fn update_accounts_resize_delta(&self, new_len: usize) {
         self.transaction_context
             .accounts
-            .update_accounts_resize_delta(self.get_data().len(), new_len)
+            .update_accounts_resize_delta(self.get_data().len(), new_len);
     }
 }
 
@@ -391,12 +400,11 @@ impl BorrowedInstructionAccount<'_, '_> {
 fn is_zeroed(buf: &[u8]) -> bool {
     const ZEROS_LEN: usize = 1024;
     const ZEROS: [u8; ZEROS_LEN] = [0; ZEROS_LEN];
-    let mut chunks = buf.chunks_exact(ZEROS_LEN);
+    let (chunks, remainder) = buf.as_chunks::<ZEROS_LEN>();
 
     #[allow(clippy::indexing_slicing)]
     {
-        chunks.all(|chunk| chunk == &ZEROS[..])
-            && chunks.remainder() == &ZEROS[..chunks.remainder().len()]
+        chunks.iter().all(|chunk| chunk == &ZEROS) && remainder == &ZEROS[..remainder.len()]
     }
 }
 

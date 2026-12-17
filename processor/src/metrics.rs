@@ -2,8 +2,10 @@
 
 use std::sync::OnceLock;
 
-use nucleus::metrics::{self as metric, OperationTimer};
-use nucleus::metrics::{IntCounter, IntGauge, MetricOperation, MetricSpec, OperationCounters};
+use nucleus::metrics::{
+    self as metric, Histogram, HistogramOpts, HistogramTimer, IntCounter, IntGauge,
+    MetricOperation, MetricSpec, OperationCounters, OperationTimer, Opts,
+};
 
 /// Process-wide processor metrics registered in the default Prometheus registry.
 static METRICS: OnceLock<Metrics> = OnceLock::new();
@@ -13,6 +15,14 @@ const OPERATION_TIME: MetricSpec = MetricSpec {
     name: "processor_operation_duration_seconds",
     help: "Processor operation duration distribution in seconds.",
 };
+const EXECUTOR_DURATION: MetricSpec = MetricSpec {
+    name: "processor_executor_duration_seconds",
+    help: "Executor wall time per transaction, including commit and excluding queue wait.",
+};
+const EXECUTOR_BUCKETS_SECONDS: [f64; 13] = [
+    20e-6, 30e-6, 50e-6, 75e-6, 100e-6, 150e-6, 200e-6, 300e-6, 450e-6, 650e-6, 900e-6, 1.2e-3,
+    1.5e-3,
+];
 /// Executors currently running transactions.
 const BUSY_EXECUTORS: MetricSpec = MetricSpec {
     name: "processor_busy_executors",
@@ -77,6 +87,11 @@ pub(crate) fn time(op: Operation) -> OperationTimer<'static> {
     op.time(METRICS.get().map(|m| &m.operations))
 }
 
+/// Starts timing executor transaction processing when metrics are initialized.
+pub(crate) fn executor_timer() -> Option<HistogramTimer> {
+    METRICS.get().map(|m| m.executor_duration.start_timer())
+}
+
 /// Refreshes the busy executor gauge.
 pub(crate) fn busy_executors(count: usize) {
     metric::with_metrics(&METRICS, |m| {
@@ -115,6 +130,7 @@ pub(crate) fn memcpy_fallback() {
 struct Metrics {
     /// Operation duration histograms in seconds.
     operations: OperationCounters,
+    executor_duration: Histogram,
     /// Executors currently running transactions.
     busy_executors: IntGauge,
     /// Transactions waiting for input-order dependencies.
@@ -137,6 +153,10 @@ impl Default for Metrics {
         ];
         Self {
             operations: OperationCounters::new(OPERATION_TIME),
+            executor_duration: metric::histogram(
+                HistogramOpts::from(Opts::from(EXECUTOR_DURATION))
+                    .buckets(EXECUTOR_BUCKETS_SECONDS.to_vec()),
+            ),
             busy_executors: metric::gauge(BUSY_EXECUTORS, 0),
             blocked_transactions: metric::gauge(BLOCKED_TRANSACTIONS, 0),
             ordering_dependencies: metric::counter(ORDERING_DEPENDENCIES, 0),

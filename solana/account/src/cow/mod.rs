@@ -335,20 +335,7 @@ impl AccountSharedData {
         Self::new_data(lamports, state, owner).map(RefCell::new)
     }
 
-    /// Creates a new fixed-size account with serialized data.
-    #[cfg(feature = "bincode")]
-    pub fn new_data_with_space<T: serde::Serialize>(
-        lamports: u64,
-        state: &T,
-        space: usize,
-        owner: &Pubkey,
-    ) -> Result<Self, bincode::Error> {
-        let mut account = Self::new(lamports, space, owner);
-        crate::codec::serialize_data(&mut account, state)?;
-        Ok(account)
-    }
-
-    /// Creates a new fixed-size serialized account wrapped in a `RefCell`.
+    /// Creates a new fixed-size bincode account wrapped in a `RefCell`.
     #[cfg(feature = "bincode")]
     pub fn new_ref_data_with_space<T: serde::Serialize>(
         lamports: u64,
@@ -356,7 +343,9 @@ impl AccountSharedData {
         space: usize,
         owner: &Pubkey,
     ) -> Result<RefCell<Self>, bincode::Error> {
-        Self::new_data_with_space(lamports, state, space, owner).map(RefCell::new)
+        let mut account = Self::new(lamports, space, owner);
+        crate::codec::serialize_data(&mut account, state)?;
+        Ok(RefCell::new(account))
     }
 
     /// Creates a new shared-data account.
@@ -428,14 +417,12 @@ bitflags::bitflags! {
     }
 }
 
-/// `wincode` codec for `StateFlags`, which is a `bitflags!` newtype and so
-/// cannot use the derives. Routed through `bincode`/`serde`, which encodes the
-/// single bits byte identically to a plain `u8`.
+/// Encode `StateFlags` as the same bits byte as the original bincode format.
 #[cfg(feature = "wincode")]
 const _: () = {
     use core::mem::MaybeUninit;
     use wincode::{
-        ReadError, ReadResult, SchemaRead, SchemaWrite, TypeMeta, WriteError, WriteResult,
+        ReadResult, SchemaRead, SchemaWrite, TypeMeta, WriteResult,
         config::ConfigCore,
         io::{Reader, Writer},
     };
@@ -450,9 +437,7 @@ const _: () = {
         }
 
         fn write(mut writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
-            let bytes = bincode::serialize(src).map_err(|_| WriteError::Custom("StateFlags"))?;
-            writer.write(&bytes)?;
-            Ok(())
+            writer.write(&[src.bits()]).map_err(Into::into)
         }
     }
 
@@ -462,8 +447,7 @@ const _: () = {
         const TYPE_META: TypeMeta = TypeMeta::Static { size: 1, zero_copy: false };
 
         fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
-            let bytes = reader.take_array::<1>()?;
-            dst.write(bincode::deserialize(&bytes).map_err(|_| ReadError::Custom("StateFlags"))?);
+            dst.write(StateFlags::from_bits_retain(reader.take_byte()?));
             Ok(())
         }
     }

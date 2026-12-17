@@ -7,8 +7,7 @@ use std::sync::{
 
 use agave_feature_set::FeatureSet;
 use arc_swap::ArcSwap;
-use serde::Serialize;
-use solana_account::{AccountBuilder, AccountMode, AccountSharedData, ReadableAccount};
+use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_feature_gate_interface::Feature;
 use solana_hash::Hash;
 use solana_keypair::Keypair;
@@ -358,11 +357,14 @@ fn clock(schedule: &EpochSchedule, block: Block) -> Clock {
     clippy::expect_used,
     reason = "All callers serialize known Engine-generated account state"
 )]
-fn runtime_account<S: Serialize>(state: &S, owner: &Pubkey) -> AccountBuilder {
-    let account = AccountSharedData::new_data(0, state, owner)
-        .expect("Engine-generated runtime accounts must be encodable");
-    let lamports = Rent::default().minimum_balance(account.data().len());
-    AccountBuilder::from(account).lamports(lamports).mode(AccountMode::Runtime)
+fn runtime_account<S: wincode::Serialize<Src = S>>(state: &S, owner: &Pubkey) -> AccountBuilder {
+    let data =
+        wincode::serialize(state).expect("Engine-generated runtime accounts must be encodable");
+    AccountBuilder::default()
+        .lamports(Rent::default().minimum_balance(data.len()))
+        .data(data)
+        .owner(*owner)
+        .mode(AccountMode::Runtime)
 }
 
 /// Active feature membership is persisted independently of startup defaults.
@@ -374,6 +376,6 @@ fn feature_account() -> AccountSharedData {
     .build()
 }
 
-fn sysvar_account<S: Serialize + SysvarId>(state: &S) -> AccountEntry {
+fn sysvar_account<S: wincode::Serialize<Src = S> + SysvarId>(state: &S) -> AccountEntry {
     (S::id(), runtime_account(state, &sysvar::ID).build())
 }

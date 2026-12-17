@@ -8,10 +8,10 @@ homepage = { workspace = true }
 license = { workspace = true }
 readme = "README.md"
 repository = { workspace = true }
-version = "4.3.1"
+version = "5.1.1"
 
 [features]
-bincode = ["dep:bincode", "dep:solana-sysvar", "serde"]
+bincode = ["dep:bincode", "serde"]
 serde = [
     "bitflags/serde",
     "dep:serde",
@@ -21,7 +21,7 @@ serde = [
     "solana-pubkey/serde"
 ]
 testkit = ["bincode"]
-wincode = ["bincode", "dep:wincode", "solana-pubkey/wincode"]
+wincode = ["serde", "dep:wincode", "solana-pubkey/wincode"]
 
 [dependencies]
 bincode = { workspace = true, optional = true }
@@ -33,12 +33,12 @@ solana-clock = { workspace = true }
 solana-instruction-error = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
-solana-sysvar = { workspace = true, features = ["bincode"], optional = true }
 thiserror = { workspace = true }
 wincode = { workspace = true, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 solana-account = { path = ".", features = ["testkit"] }
+solana-clock = { workspace = true, features = ["serde"] }
 solana-pubkey = { workspace = true, features = ["std"] }
 
 [lints]

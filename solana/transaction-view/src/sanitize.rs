@@ -125,14 +125,14 @@ fn sanitize_signatures(view: &UnsanitizedTransactionView<impl TransactionData>) 
 }
 
 /// Accounts (aka Addresses) Constraints:
-/// * for v1: 1 <= NumAddresses <= 64
+/// * for v1: 1 <= NumAddresses <= 96 (SIMD-0596)
 /// * for Magicblock: 1 <= NumAddresses <= 255
 /// * for legacy/v0: 1 <= NumAddresses <= 255
 /// * No duplicate addresses
 fn sanitize_account_access(view: &UnsanitizedTransactionView<impl TransactionData>) -> Result<()> {
     let addresses_limit = match view.version() {
         TransactionVersion::Legacy | TransactionVersion::V0 => MAX_LEGACY_OR_V0_ACCOUNT_KEYS,
-        TransactionVersion::V1 => 64,
+        TransactionVersion::V1 => 96,
         TransactionVersion::Magicblock => MAX_MAGICBLOCK_ACCOUNT_LOCKS as u16,
     };
 
@@ -647,24 +647,26 @@ mod tests {
             );
         }
 
-        // V1: too many static accounts.
+        // Standard V1 accepts the additional SIMD-0596 keys up to 96, not 97.
+        for (num_keys, expected) in
+            [(65, Ok(())), (96, Ok(())), (97, Err(TransactionViewError::SanitizeError))]
         {
             let transaction = create_v1_transaction(
                 1,
                 MessageHeader {
                     num_required_signatures: 1,
                     num_readonly_signed_accounts: 0,
-                    num_readonly_unsigned_accounts: 63,
+                    num_readonly_unsigned_accounts: num_keys - 1,
                 },
-                (0..65).map(|_| Pubkey::new_unique()).collect(),
+                (0..num_keys).map(|_| Pubkey::new_unique()).collect(),
                 vec![],
                 TransactionConfig::empty(),
             );
             let data = wincode::serialize(&transaction).unwrap();
-            let view = TransactionView::try_new_unsanitized(data.as_ref()).unwrap();
             assert_eq!(
-                sanitize_account_access(&view),
-                Err(TransactionViewError::SanitizeError)
+                TransactionView::try_new_sanitized(data.as_slice(), true).map(|_| ()),
+                expected,
+                "V1 transaction with {num_keys} keys",
             );
         }
     }

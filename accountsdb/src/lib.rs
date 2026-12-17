@@ -418,9 +418,9 @@ pub enum AccountsDBError {
     /// The stored checksum does not match the current persisted state.
     #[error("database integrity check failed")]
     Corruption,
-    /// Volatile snapshot serialization error.
-    #[error("volatile snapshot serialization error: {0}")]
-    Serde(#[source] Box<bincode::ErrorKind>),
+    /// Volatile snapshot deserialization error.
+    #[error("volatile snapshot deserialization error: {0}")]
+    Serde(#[source] wincode::ReadError),
 }
 
 /// Result type used by the accountsdb crate.

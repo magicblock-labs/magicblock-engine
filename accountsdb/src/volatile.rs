@@ -1,11 +1,6 @@
 //! In-memory account cache and program ownership sets.
 
-use std::{
-    collections::BTreeSet,
-    fs::{self, File},
-    io::BufReader,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use ahash::RandomState;
 use nucleus::Slot;
@@ -14,7 +9,10 @@ use solana_account::{AccountMode, AccountSharedData, OwnedAccount, ReadableAccou
 use solana_pubkey::Pubkey;
 use tracing::info;
 
-use crate::{Result, snapshot::VOLATILE_DB_FILE};
+use crate::{
+    Result,
+    snapshot::{VOLATILE_DB_FILE, read_volatile},
+};
 
 /// Owned accounts keyed by account pubkey.
 type AccountsMap = HashMap<Pubkey, OwnedAccount, RandomState>;
@@ -37,18 +35,17 @@ impl VolatileStore {
     pub(crate) fn new(path: &Path) -> Result<Self> {
         const CAP: usize = 2048;
         let snapshot = path.join(VOLATILE_DB_FILE);
-        let accounts: AccountsMap = if snapshot.exists() {
-            let mut r = BufReader::new(File::open(&snapshot)?);
-            let accs: AccountsMap = bincode::deserialize_from(&mut r)?;
+        let accounts = AccountsMap::with_capacity_and_hasher(CAP, Default::default());
+        if snapshot.exists() {
+            read_volatile(&snapshot, |key, account| {
+                accounts.upsert_sync(key, account);
+            })?;
             fs::remove_file(snapshot)?;
             info!(
-                count = accs.len(),
+                count = accounts.len(),
                 "restored volatile accounts from snapshot"
             );
-            accs
-        } else {
-            AccountsMap::with_capacity_and_hasher(CAP, Default::default())
-        };
+        }
 
         let programs = ProgramsMap::with_capacity_and_hasher(CAP, Default::default());
         accounts.iter_sync(|&pk, acc| {
@@ -86,6 +83,16 @@ impl VolatileStore {
                 set.is_empty()
             });
         }
+    }
+
+    /// Captures the accounts in one scan while the caller excludes writes.
+    pub(crate) fn capture(&self) -> Vec<(Pubkey, OwnedAccount)> {
+        let mut accounts = Vec::new();
+        self.accounts.iter_sync(|key, account| {
+            accounts.push((*key, account.clone()));
+            true
+        });
+        accounts
     }
 
     /// Returns the owned account currently cached for `pubkey`.

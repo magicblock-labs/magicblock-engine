@@ -1,7 +1,7 @@
 use {
     crate::{IndexOfAccount, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, MAX_ACCOUNT_DATA_LEN},
     solana_account::AccountSharedData,
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     std::{
         cell::{Cell, UnsafeCell},
@@ -105,16 +105,11 @@ impl TransactionAccounts {
         Ok(())
     }
 
-    pub(crate) fn update_accounts_resize_delta(
-        &self,
-        old_len: usize,
-        new_len: usize,
-    ) -> Result<(), InstructionError> {
+    pub(crate) fn update_accounts_resize_delta(&self, old_len: usize, new_len: usize) {
         let accounts_resize_delta = self.resize_delta.get();
         self.resize_delta.set(
             accounts_resize_delta.saturating_add((new_len as i64).saturating_sub(old_len as i64)),
         );
-        Ok(())
     }
 
     pub(crate) fn can_data_be_resized(
@@ -330,7 +325,7 @@ mod tests {
             AccountBuilder, AccountFieldPatch, AccountMode, AccountSharedData, DirtyMarkers,
             ReadableAccount, StateFlags, WritableAccount,
         },
-        solana_instruction::error::InstructionError,
+        solana_instruction_error::InstructionError,
         solana_pubkey::Pubkey,
     };
 

@@ -25,6 +25,7 @@ solana-transaction-context = { workspace = true }
 [dev-dependencies]
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
+# Used by the expansion of `with_mock_invoke_context!`.
 solana-svm-callback = { workspace = true, features = ["agave-unstable-api"] }
 solana-svm-feature-set = { workspace = true, features = ["agave-unstable-api"] }
 

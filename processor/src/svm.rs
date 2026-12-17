@@ -26,6 +26,7 @@ use solana_svm::{
         TransactionBatchProcessor, TransactionProcessingConfig, TransactionProcessingEnvironment,
     },
 };
+use solana_svm_feature_set::SVMFeatureSet;
 use solana_sysvar::clock::Clock;
 use solana_transaction_error::TransactionResult;
 
@@ -50,12 +51,12 @@ impl SvmContext {
     /// Builds the SVM runtime environment and batch processor from current state.
     pub(crate) fn new(state: &Keeper, cache: Arc<ProgramCache>) -> Self {
         let features = state.features();
-        let envs = Self::environments(&features);
+        let runtime_features = Self::runtime_features(&features);
         let block = state.blocks().latest();
         let env = TransactionProcessingEnvironment {
             blockhash: block.hash,
-            feature_set: features.runtime_features(),
-            program_runtime_environments_for_execution: envs,
+            feature_set: runtime_features,
+            program_runtime_environments_for_execution: Self::environments(&runtime_features),
             rent: state.rent(),
             blockhash_lamports_per_signature: 0,
             epoch_total_stake: 0,
@@ -71,14 +72,28 @@ impl SvmContext {
         Self { processor, env, config, features }
     }
 
+    fn runtime_features(features: &FeatureSet) -> SVMFeatureSet {
+        let mut runtime_features = features.runtime_features();
+        // Enable these syscall interfaces independently of feature accounts.
+        runtime_features.blake3_syscall_enabled = true;
+        runtime_features.enable_big_mod_exp_syscall = true;
+        runtime_features.enable_sha512_syscall = true;
+        runtime_features.invoke_signed_v2 = true;
+        runtime_features.remaining_compute_units_syscall_enabled = true;
+        runtime_features.secp256r1_syscall_enabled = true;
+        // Engine does not maintain validator stake state.
+        runtime_features.enable_get_epoch_stake_syscall = false;
+        runtime_features
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "Static syscall registry collisions are a programming error"
     )]
-    fn environments(features: &FeatureSet) -> ProgramRuntimeEnvironments {
+    fn environments(runtime_features: &SVMFeatureSet) -> ProgramRuntimeEnvironments {
         let budget = Default::default();
         let mut runtime_env = agave_syscalls::create_program_runtime_environment(
-            &features.runtime_features(),
+            runtime_features,
             &budget,
             false, // Accept legacy ELFs already deployed on the base chain.
             false,
@@ -108,8 +123,10 @@ impl SvmContext {
         }
         let features = state.features();
         if !Arc::ptr_eq(&self.features, &features) {
-            self.env.program_runtime_environments_for_execution = Self::environments(&features);
-            self.env.feature_set = features.runtime_features();
+            let runtime_features = Self::runtime_features(&features);
+            self.env.program_runtime_environments_for_execution =
+                Self::environments(&runtime_features);
+            self.env.feature_set = runtime_features;
             self.features = features;
         }
         let features = &self.features;
@@ -147,7 +164,7 @@ impl SvmContext {
     }
 
     /// Derives limits from V1 inline config or compute-budget instructions for
-    /// other versions. Fees are zero and depth-8 CPIs disabled on the ER.
+    /// other versions. Fees are zero on the ER.
     fn parse_details(
         txn: &ResolvedTransaction,
         features: &FeatureSet,
@@ -176,7 +193,7 @@ impl SvmContext {
         let mut budget = SVMTransactionExecutionBudget {
             compute_unit_limit: u64::from(units),
             heap_size: heap,
-            ..SVMTransactionExecutionBudget::default() // Depth-8 CPIs remain disabled.
+            ..SVMTransactionExecutionBudget::default()
         };
         if matches!(txn.version(), TransactionVersion::Magicblock) {
             budget.max_instruction_trace_length = MAGICBLOCK_INSTRUCTION_TRACE_LENGTH;

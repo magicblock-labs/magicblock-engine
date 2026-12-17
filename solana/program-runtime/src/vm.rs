@@ -5,14 +5,14 @@ use qualifier_attr::qualifiers;
 use {
     crate::{
         execution_budget::MAX_INSTRUCTION_STACK_DEPTH,
-        invoke_context::{BpfAllocator, InvokeContext, SerializedAccountMetadata, SyscallContext},
+        invoke_context::{BpfAllocator, InvokeContext, SerializedAccountMetadata},
         mem_pool::VmMemoryPool,
         memory_context::MemoryContext,
         serialization, stable_log,
     },
     cfg_if::cfg_if,
-    solana_instruction::error::InstructionError,
-    solana_program_entrypoint::{MAX_PERMITTED_DATA_INCREASE, SUCCESS},
+    solana_instruction_error::InstructionError,
+    solana_program_entrypoint::SUCCESS,
     solana_sbpf::{
         ebpf::{self, MM_HEAP_START},
         elf::Executable,
@@ -64,10 +64,6 @@ pub fn create_vm<'a, 'b, 'c>(
         regions,
         invoke_context.transaction_context,
     )?;
-    invoke_context.set_syscall_context(SyscallContext {
-        allocator: BpfAllocator::new(heap_size as u64),
-        accounts_metadata: accounts_metadata.clone(),
-    })?;
     invoke_context.memory_contexts.set_memory_context_abi_v1(MemoryContext::new(
         BpfAllocator::new(heap_size as u64),
         accounts_metadata,
@@ -192,28 +188,17 @@ pub fn execute<'a, 'b, 'c>(
             let use_jit = executable.get_compiled_program().is_some();
         }
     }
-    let direct_account_pointers_in_program_input =
-        invoke_context.get_feature_set().direct_account_pointers_in_program_input;
-
     let mut serialize_time = Measure::start("serialize");
-    let (parameter_bytes, regions, accounts_metadata, instruction_data_offset) =
-        serialization::serialize_parameters(
-            &instruction_context,
-            direct_account_pointers_in_program_input,
-        )?;
+    let serialization::SerializationResult {
+        parameter_bytes,
+        regions,
+        accounts_metadata,
+        instruction_data_addr,
+        account_pointers_addr,
+    } = serialization::serialize_parameters(&instruction_context)?;
     serialize_time.stop();
-
-    // save the account addresses so in case we hit an AccessViolation error we
-    // can map to a more specific error
-    let account_region_addrs = accounts_metadata
-        .iter()
-        .map(|m| {
-            let vm_end = m.vm_data_addr.saturating_add(m.original_data_len as u64).saturating_add(
-                if !is_loader_deprecated { MAX_PERMITTED_DATA_INCREASE as u64 } else { 0 },
-            );
-            m.vm_data_addr..vm_end
-        })
-        .collect::<Vec<_>>();
+    let instruction_data_len = instruction_context.get_instruction_data().len();
+    let instruction_account_count = accounts_metadata.len();
 
     let mut create_vm_time = Measure::start("create_vm");
     let execution_result = {
@@ -234,7 +219,12 @@ pub fn execute<'a, 'b, 'c>(
         }
         let mut execute_time = Measure::start("execute");
         vm.registers[1] = ebpf::MM_INPUT_START;
-        vm.registers[2] = instruction_data_offset as u64;
+        vm.registers[2] = instruction_data_addr;
+        if let Some(account_pointers_addr) = account_pointers_addr {
+            vm.registers[3] = instruction_data_len as u64;
+            vm.registers[4] = account_pointers_addr;
+            vm.registers[5] = instruction_account_count as u64;
+        }
         let mut execution_mode =
             if use_jit { ExecutionMode::PreferJit } else { ExecutionMode::Interpreted };
         let mut call_frames = MEMORY_POOL.with_borrow_mut(|memory_pool| {
@@ -303,8 +293,18 @@ pub fn execute<'a, 'b, 'c>(
                     // Account data is directly mapped. A write to readonly data
                     // or an access into the reserved growth range appears as a
                     // memory violation; map it to the account-specific error.
-                    if let Some((instruction_account_index, vm_addr_range)) = account_region_addrs
+                    let metadata =
+                        &invoke_context.memory_contexts.memory_context_abi_v1()?.accounts_metadata;
+                    if let Some((instruction_account_index, vm_addr_range)) = metadata
                         .iter()
+                        .map(|account| {
+                            let size = serialization::account_data_region_size(
+                                is_loader_deprecated,
+                                account.original_data_len,
+                            );
+                            let start = account.vm_data_addr;
+                            start..start.saturating_add(size as u64)
+                        })
                         .enumerate()
                         .find(|(_, vm_addr_range)| vm_addr_range.contains(&vm_addr))
                     {
@@ -364,7 +364,7 @@ pub fn execute<'a, 'b, 'c>(
         serialization::deserialize_parameters(
             &invoke_context.transaction_context.get_current_instruction_context()?,
             parameter_bytes,
-            &invoke_context.get_syscall_context()?.accounts_metadata,
+            &invoke_context.memory_contexts.memory_context_abi_v1()?.accounts_metadata,
         )
     }
 

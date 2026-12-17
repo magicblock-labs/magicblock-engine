@@ -1,10 +1,9 @@
 use agave_feature_set::FeatureSet;
-use nucleus::Slot;
 use solana_account::AccountSharedData;
 use solana_precompile_error::PrecompileError;
 use solana_pubkey::Pubkey;
 use solana_svm::transaction_processing_callback::{
-    InvokeContextCallback, TransactionProcessingCallback,
+    AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
 };
 use tracing::error;
 
@@ -18,8 +17,8 @@ pub(crate) struct LoadCallback<'a, const SIMULATION: bool> {
     pub(crate) loader: AccountLoader<'a>,
 }
 
-impl<const SIMULATION: bool> TransactionProcessingCallback for LoadCallback<'_, SIMULATION> {
-    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+impl<const SIMULATION: bool> AccountLoadCallback for LoadCallback<'_, SIMULATION> {
+    fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
         let account = if SIMULATION {
             self.loader.read(pubkey, Clone::clone)
         } else {
@@ -31,9 +30,10 @@ impl<const SIMULATION: bool> TransactionProcessingCallback for LoadCallback<'_, 
         account
             .inspect_err(|error| error!(?error, "accountsdb load error"))
             .unwrap_or_default()
-            .map(|acc| (acc, 0))
     }
 }
+
+impl<const SIMULATION: bool> TransactionProcessingCallback for LoadCallback<'_, SIMULATION> {}
 
 /// Supplies feature-dependent behavior while the SVM invokes programs.
 pub(crate) struct InvokeCallback<'a> {

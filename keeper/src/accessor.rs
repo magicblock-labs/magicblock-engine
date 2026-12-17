@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use accountsdb::{AccountEntry, AccountsDB, AccountsDBError};
+use accountsdb::{AccountEntry, AccountsDB};
 use ledger::{
     LedgerRequestError,
     request::*,
@@ -18,7 +18,9 @@ use nucleus::{
     tls::{EncodedMessage, TlsManager},
 };
 use smallvec::SmallVec;
-use solana_account::{AccountSharedData, CoWAccount};
+use solana_account::{
+    AccountSharedData, CoWAccount, ReadableAccount, state_traits::StateMutWincode,
+};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar;
@@ -98,11 +100,14 @@ impl<'a> AccountsAccessor<'a> {
             .ok_or(KeeperError::MissingSysvar(SlotHashes::id()))?;
         let mut cacc =
             unsafe { loader.load(&Clock::id()) }?.ok_or(KeeperError::MissingSysvar(Clock::id()))?;
-        let mut hashes: SlotHashes = hacc.deserialize_data().map_err(AccountsDBError::from)?;
+        let mut hashes: SlotHashes = wincode::deserialize(hacc.data())
+            .map_err(|error| KeeperError::DecodeSysvar(SlotHashes::id(), error))?;
         hashes.add(block.slot, block.hash);
-        hacc.serialize_data(&hashes).map_err(AccountsDBError::from)?;
+        hacc.set_state(&hashes)
+            .map_err(|error| KeeperError::WriteSysvar(SlotHashes::id(), error))?;
         let clock = self.keeper.clock(block);
-        cacc.serialize_data(&clock).map_err(AccountsDBError::from)?;
+        cacc.set_state(&clock)
+            .map_err(|error| KeeperError::WriteSysvar(Clock::id(), error))?;
         self.store(&[(SlotHashes::id(), hacc), (Clock::id(), cacc)]).map_err(Into::into)
     }
 }

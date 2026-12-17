@@ -1,7 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 use solana_account::{AccountFieldPatch, OwnedAccount, StateFlags};
-use solana_instruction::{AccountMeta, Instruction, error::InstructionError};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
 use solana_pubkey::{Pubkey, declare_id};
 use wincode::{SchemaRead, SchemaWrite};
 

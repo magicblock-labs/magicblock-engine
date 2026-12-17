@@ -145,7 +145,12 @@ pub(super) fn sigverify(view: &TransactionView) -> Result<()> {
 pub(crate) fn magicblock(mut instructions: Vec<Instruction>, engine: &Engine) -> Result<Vec<u8>> {
     // Randomize the signed payload: repeated operations can share a blockhash.
     instructions.push(MagicRootInstruction::Nonce(rand::random()).compose(engine.authority())?);
-    let message = v1::Message::try_compile(&engine.authority(), &instructions, engine.blockhash())?;
+    let message = v1::Message::try_compile_with_config(
+        &engine.authority(),
+        &instructions,
+        engine.blockhash(),
+        v1::TransactionConfig::empty(),
+    )?;
     // Private transactions have larger payloads but still obey runtime
     // instruction-trace and account-index limits.
     if message.instructions.len() > MAGICBLOCK_INSTRUCTION_TRACE_LENGTH {

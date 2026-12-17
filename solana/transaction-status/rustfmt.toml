@@ -1,0 +1,2 @@
+# Keep the imported Agave source at its upstream formatting widths.
+max_width = 100

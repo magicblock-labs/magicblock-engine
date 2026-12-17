@@ -4,13 +4,14 @@ use {
     crate::{
         invoke_context::{InvokeContext, SerializedAccountMetadata},
         memory::{
-            MemoryTranslationError, address_is_aligned, translate_slice, translate_type,
-            translate_type_mut_for_cpi, translate_vm_slice,
+            MemoryTranslationError, translate_slice, translate_type, translate_type_mut_for_cpi,
+            translate_vm_slice,
         },
         serialization::{account_data_region_size, create_memory_region_of_account},
     },
     solana_account_info::AccountInfo,
-    solana_instruction::{AccountMeta, Instruction, error::InstructionError},
+    solana_instruction::{AccountMeta, Instruction},
+    solana_instruction_error::InstructionError,
     solana_loader_v3_interface::instruction as bpf_loader_upgradeable,
     solana_pubkey::{MAX_SEEDS, Pubkey, PubkeyError},
     solana_sbpf::{ebpf, memory_region::MemoryMapping},
@@ -67,7 +68,7 @@ const ACCOUNT_INFO_BYTE_SIZE: usize = 80;
 /// Rust representation of C's SolInstruction
 #[derive(Debug)]
 #[repr(C)]
-struct SolInstruction {
+pub struct SolInstruction {
     pub program_id_addr: u64,
     pub accounts_addr: u64,
     pub accounts_len: u64,
@@ -82,6 +83,14 @@ struct SolAccountMeta {
     pub pubkey_addr: u64,
     pub is_writable: bool,
     pub is_signer: bool,
+}
+
+/// Indexed account meta used by the ABIv1 CPI syscall.
+#[repr(C)]
+struct SolAccountMetaV2 {
+    account_index: u16,
+    is_writable: u8,
+    is_signer: u8,
 }
 
 /// Byte-valid representation of an account meta supplied by an SBF program.
@@ -128,10 +137,8 @@ struct SolAccountInfo {
     pub executable: bool,
 }
 
-/// Maximum number of account info structs that can be used in a single CPI invocation
-const MAX_CPI_ACCOUNT_INFOS: usize = 128;
-/// Maximum number of account info structs that can be used in a single CPI invocation with SIMD-0339 active
-const MAX_CPI_ACCOUNT_INFOS_SIMD_0339: usize = 255;
+/// Maximum number of account infos passed to a single CPI.
+const MAX_CPI_ACCOUNT_INFOS: usize = 255;
 
 /// Check that an account info pointer field points to the expected address
 fn check_account_info_pointer(
@@ -171,20 +178,9 @@ fn check_instruction_size(num_accounts: usize, data_len: usize) -> Result<(), Er
 }
 
 /// Check that the number of account infos is within the CPI limit
-fn check_account_infos(
-    num_account_infos: usize,
-    invoke_context: &InvokeContext,
-) -> Result<(), Error> {
-    let max_cpi_account_infos = if invoke_context.get_feature_set().increase_cpi_account_info_limit
-    {
-        MAX_CPI_ACCOUNT_INFOS_SIMD_0339
-    } else if invoke_context.get_feature_set().increase_tx_account_lock_limit {
-        MAX_CPI_ACCOUNT_INFOS
-    } else {
-        64
-    };
+fn check_account_infos(num_account_infos: usize) -> Result<(), Error> {
     let num_account_infos = num_account_infos as u64;
-    let max_account_infos = max_cpi_account_infos as u64;
+    let max_account_infos = MAX_CPI_ACCOUNT_INFOS as u64;
     if num_account_infos > max_account_infos {
         return Err(Box::new(CpiError::MaxInstructionAccountInfosExceeded {
             num_account_infos,
@@ -192,6 +188,20 @@ fn check_account_infos(
         }));
     }
     Ok(())
+}
+
+fn charge_instruction_translation(
+    invoke_context: &InvokeContext,
+    account_metas: usize,
+    data_len: usize,
+) -> Result<(), Error> {
+    let bytes_per_unit = invoke_context.get_execution_cost().cpi_bytes_per_unit;
+    let data_units = (data_len as u64).checked_div(bytes_per_unit).unwrap_or(u64::MAX);
+    // Charge for the translated meta, regardless of its input ABI layout.
+    let meta_units = (account_metas.saturating_mul(size_of::<AccountMeta>()) as u64)
+        .checked_div(bytes_per_unit)
+        .unwrap_or(u64::MAX);
+    consume_compute_meter(invoke_context, data_units.saturating_add(meta_units))
 }
 
 /// Check whether a program is authorized for CPI
@@ -237,9 +247,9 @@ pub struct CallerAccount<'a> {
     //
     // Empty when account data is directly mapped.
     pub serialized_data: &'a mut [u8],
-    // Given the corresponding input AccountInfo::data, vm_data_addr points to
-    // the pointer field and ref_to_len_in_vm points to the length field.
+    // Guest address of the mapped account data.
     pub vm_data_addr: u64,
+    // Data length as seen by the caller.
     pub ref_to_len_in_vm: &'a mut u64,
 }
 
@@ -474,28 +484,10 @@ pub fn translate_instruction_rust(
 
     check_instruction_size(account_metas.len(), data.len())?;
 
-    let mut total_cu_translation_cost: u64 = (data.len() as u64)
-        .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-        .unwrap_or(u64::MAX);
-
-    if invoke_context.get_feature_set().increase_cpi_account_info_limit {
-        // Each account meta is 34 bytes (32 for pubkey, 1 for is_signer, 1 for is_writable)
-        let account_meta_translation_cost =
-            (account_metas.len().saturating_mul(size_of::<AccountMeta>()) as u64)
-                .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-                .unwrap_or(u64::MAX);
-
-        total_cu_translation_cost =
-            total_cu_translation_cost.saturating_add(account_meta_translation_cost);
-    }
-
-    consume_compute_meter(invoke_context, total_cu_translation_cost)?;
+    charge_instruction_translation(invoke_context, account_metas.len(), data.len())?;
 
     let mut accounts = Vec::with_capacity(account_metas.len());
-    #[allow(clippy::needless_range_loop)]
-    for account_index in 0..account_metas.len() {
-        #[allow(clippy::indexing_slicing)]
-        let account_meta = &account_metas[account_index];
+    for account_meta in account_metas {
         accounts.push(AccountMeta {
             pubkey: Pubkey::new_from_array(account_meta.pubkey),
             is_signer: translate_bool(account_meta.is_signer)?,
@@ -520,7 +512,7 @@ pub fn translate_accounts_rust<'a>(
     let (account_infos, account_info_keys) = translate_account_infos(
         account_infos_addr,
         account_infos_len,
-        |account_info: &AccountInfo| account_info.key as *const _ as u64,
+        |account_info: &AccountInfo| Ok(account_info.key as *const _ as u64),
         memory_mapping,
         invoke_context,
         check_aligned,
@@ -587,66 +579,88 @@ pub fn translate_signers(
 pub use translate_signers as translate_signers_c;
 pub use translate_signers as translate_signers_rust;
 
-pub fn translate_instruction_c(
+fn translate_sol_instruction<T>(
     addr: u64,
     invoke_context: &InvokeContext,
+    account_meta_alignment: usize,
+    convert: impl Fn(&T, &MemoryMapping, bool) -> Result<AccountMeta, Error>,
 ) -> Result<Instruction, Error> {
     let check_aligned = invoke_context.get_check_aligned();
     let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-    let ix_c = translate_type::<SolInstruction>(memory_mapping, addr, check_aligned)?;
-
-    let program_id = translate_type::<Pubkey>(memory_mapping, ix_c.program_id_addr, check_aligned)?;
-    let account_metas = translate_slice::<UntrustedSolAccountMeta>(
+    let instruction = translate_type::<SolInstruction>(memory_mapping, addr, check_aligned)?;
+    let program_id =
+        translate_type::<Pubkey>(memory_mapping, instruction.program_id_addr, check_aligned)?;
+    let account_metas = translate_slice::<T>(
         memory_mapping,
-        ix_c.accounts_addr,
-        ix_c.accounts_len,
+        instruction.accounts_addr,
+        instruction.accounts_len,
         check_aligned,
     )?;
-    if check_aligned && !address_is_aligned::<SolAccountMeta>(account_metas.as_ptr() as u64) {
-        return Err(Box::new(MemoryTranslationError::UnalignedPointer));
+    // Byte-valid C metas can have weaker Rust alignment than their guest ABI.
+    if check_aligned
+        && !account_metas.is_empty()
+        && !account_metas.as_ptr().addr().is_multiple_of(account_meta_alignment)
+    {
+        return Err(MemoryTranslationError::UnalignedPointer.into());
     }
-    let data = translate_slice::<u8>(memory_mapping, ix_c.data_addr, ix_c.data_len, check_aligned)?;
+    let data = translate_slice::<u8>(
+        memory_mapping,
+        instruction.data_addr,
+        instruction.data_len,
+        check_aligned,
+    )?;
 
-    check_instruction_size(ix_c.accounts_len as usize, data.len())?;
+    check_instruction_size(account_metas.len(), data.len())?;
+    charge_instruction_translation(invoke_context, account_metas.len(), data.len())?;
 
-    let mut total_cu_translation_cost: u64 = (data.len() as u64)
-        .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-        .unwrap_or(u64::MAX);
-
-    if invoke_context.get_feature_set().increase_cpi_account_info_limit {
-        // Each account meta is 34 bytes (32 for pubkey, 1 for is_signer, 1 for is_writable)
-        let account_meta_translation_cost =
-            (ix_c.accounts_len.saturating_mul(size_of::<AccountMeta>() as u64))
-                .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-                .unwrap_or(u64::MAX);
-
-        total_cu_translation_cost =
-            total_cu_translation_cost.saturating_add(account_meta_translation_cost);
-    }
-
-    consume_compute_meter(invoke_context, total_cu_translation_cost)?;
-
-    let mut accounts = Vec::with_capacity(ix_c.accounts_len as usize);
-    #[allow(clippy::needless_range_loop)]
-    for account_index in 0..ix_c.accounts_len as usize {
-        #[allow(clippy::indexing_slicing)]
-        let account_meta = &account_metas[account_index];
-        let is_signer = translate_bool(account_meta.is_signer)?;
-        let is_writable = translate_bool(account_meta.is_writable)?;
-        let pubkey_addr = u64::from_ne_bytes(account_meta.pubkey_addr);
-        let pubkey = translate_type::<Pubkey>(memory_mapping, pubkey_addr, check_aligned)?;
-        accounts.push(AccountMeta {
-            pubkey: *pubkey,
-            is_signer,
-            is_writable,
-        });
-    }
-
+    let accounts = account_metas
+        .iter()
+        .map(|meta| convert(meta, memory_mapping, check_aligned))
+        .collect::<Result<_, _>>()?;
     Ok(Instruction {
         accounts,
         data: data.to_vec(),
         program_id: *program_id,
     })
+}
+
+pub fn translate_instruction_c(
+    addr: u64,
+    invoke_context: &InvokeContext,
+) -> Result<Instruction, Error> {
+    translate_sol_instruction(
+        addr,
+        invoke_context,
+        align_of::<SolAccountMeta>(),
+        |meta: &UntrustedSolAccountMeta, mapping, aligned| {
+            let is_signer = translate_bool(meta.is_signer)?;
+            let is_writable = translate_bool(meta.is_writable)?;
+            let pubkey_addr = u64::from_ne_bytes(meta.pubkey_addr);
+            let pubkey = *translate_type(mapping, pubkey_addr, aligned)?;
+            Ok(AccountMeta { pubkey, is_signer, is_writable })
+        },
+    )
+}
+
+pub fn translate_instruction_v2(
+    addr: u64,
+    invoke_context: &InvokeContext,
+) -> Result<Instruction, Error> {
+    let context = invoke_context.transaction_context.get_current_instruction_context()?;
+    translate_sol_instruction(
+        addr,
+        invoke_context,
+        align_of::<SolAccountMetaV2>(),
+        |meta: &SolAccountMetaV2, _, _| {
+            let is_signer = translate_bool(meta.is_signer)?;
+            let is_writable = translate_bool(meta.is_writable)?;
+            Ok(AccountMeta {
+                pubkey: *context.get_key_of_instruction_account(meta.account_index)?,
+                is_signer,
+                is_writable,
+            })
+        },
+    )
 }
 
 pub fn translate_accounts_c<'a>(
@@ -659,7 +673,7 @@ pub fn translate_accounts_c<'a>(
     let (account_infos, account_info_keys) = translate_account_infos(
         account_infos_addr,
         account_infos_len,
-        |account_info: &SolAccountInfo| account_info.key_addr,
+        |account_info: &SolAccountInfo| Ok(account_info.key_addr),
         memory_mapping,
         invoke_context,
         check_aligned,
@@ -676,7 +690,60 @@ pub fn translate_accounts_c<'a>(
     )
 }
 
-/// Call process instruction, common to both Rust and C
+pub fn translate_accounts_v2<'a>(
+    account_metas_addr: u64,
+    account_metas_len: u64,
+    invoke_context: &InvokeContext,
+) -> Result<Vec<TranslatedAccount<'a>>, Error> {
+    let check_aligned = invoke_context.get_check_aligned();
+    let mapping = invoke_context.memory_contexts.memory_mapping()?;
+    let metadata = &invoke_context.memory_contexts.memory_context_abi_v1()?.accounts_metadata;
+    let (metas, keys) = translate_account_infos(
+        account_metas_addr,
+        account_metas_len,
+        |meta: &SolAccountMetaV2| {
+            metadata
+                .get(usize::from(meta.account_index))
+                .map(|account| account.vm_key_addr)
+                .ok_or_else(|| InstructionError::MissingAccount.into())
+        },
+        mapping,
+        invoke_context,
+        check_aligned,
+    )?;
+    translate_accounts_common(
+        &keys,
+        metas,
+        account_metas_addr,
+        invoke_context,
+        mapping,
+        check_aligned,
+        |context, mapping, aligned, _, meta, canonical| {
+            let account = metadata
+                .get(usize::from(meta.account_index))
+                .ok_or(InstructionError::MissingAccount)?;
+            check_account_info_pointer(context, account.vm_addr, canonical.vm_addr, "account")?;
+            // ABIv1 stores the data length immediately before the mapped bytes.
+            let len_addr = canonical.vm_data_addr.saturating_sub(size_of::<u64>() as u64);
+            let ref_to_len_in_vm = translate_type_mut_for_cpi::<u64>(mapping, len_addr, aligned)?;
+            let serialized_data = CallerAccount::get_serialized_data(
+                aligned,
+                canonical.original_data_len,
+                *ref_to_len_in_vm as usize,
+            )?;
+            Ok(CallerAccount {
+                lamports: translate_type_mut_for_cpi(mapping, canonical.vm_lamports_addr, aligned)?,
+                owner: translate_type_mut_for_cpi(mapping, canonical.vm_owner_addr, aligned)?,
+                original_data_len: canonical.original_data_len,
+                serialized_data,
+                vm_data_addr: canonical.vm_data_addr,
+                ref_to_len_in_vm,
+            })
+        },
+    )
+}
+
+/// Dispatch a CPI after translating the caller's ABI.
 pub fn cpi_common<S: SyscallInvokeSigned>(
     invoke_context: &mut InvokeContext,
     instruction_addr: u64,
@@ -789,7 +856,7 @@ fn translate_account_infos<'a, T, F>(
     check_aligned: bool,
 ) -> Result<(&'a [T], Vec<&'a Pubkey>), Error>
 where
-    F: Fn(&T) -> u64,
+    F: Fn(&T) -> Result<u64, Error>,
 {
     // In the same vein as the other check_account_info_pointer() checks, we don't lock
     // this pointer to a specific address but we don't want it to be inside accounts, or
@@ -806,30 +873,20 @@ where
         account_infos_len,
         check_aligned,
     )?;
-    check_account_infos(account_infos.len(), invoke_context)?;
+    check_account_infos(account_infos.len())?;
 
-    if invoke_context.get_feature_set().increase_cpi_account_info_limit {
-        let account_infos_bytes = account_infos.len().saturating_mul(ACCOUNT_INFO_BYTE_SIZE);
+    let account_infos_bytes = account_infos.len().saturating_mul(ACCOUNT_INFO_BYTE_SIZE);
+    consume_compute_meter(
+        invoke_context,
+        (account_infos_bytes as u64)
+            .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
+            .unwrap_or(u64::MAX),
+    )?;
 
-        consume_compute_meter(
-            invoke_context,
-            (account_infos_bytes as u64)
-                .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
-                .unwrap_or(u64::MAX),
-        )?;
-    }
-
-    let mut account_info_keys = Vec::with_capacity(account_infos_len as usize);
-    #[allow(clippy::needless_range_loop)]
-    for account_index in 0..account_infos_len as usize {
-        #[allow(clippy::indexing_slicing)]
-        let account_info = &account_infos[account_index];
-        account_info_keys.push(translate_type::<Pubkey>(
-            memory_mapping,
-            key_addr(account_info),
-            check_aligned,
-        )?);
-    }
+    let account_info_keys = account_infos
+        .iter()
+        .map(|account_info| translate_type(memory_mapping, key_addr(account_info)?, check_aligned))
+        .collect::<Result<_, _>>()?;
     Ok((account_infos, account_info_keys))
 }
 
@@ -859,9 +916,8 @@ where
     let instruction_context = transaction_context.get_current_instruction_context()?;
     let mut accounts = Vec::with_capacity(next_instruction_accounts.len());
 
-    // unwrapping here is fine: we're in a syscall and the method below fails
-    // only outside syscalls
-    let accounts_metadata = &invoke_context.get_syscall_context().unwrap().accounts_metadata;
+    let accounts_metadata =
+        &invoke_context.memory_contexts.memory_context_abi_v1()?.accounts_metadata;
 
     for (instruction_account_index, instruction_account) in
         next_instruction_accounts.iter().enumerate()
@@ -1005,8 +1061,9 @@ fn update_caller_account_region(
             .find_region(caller_account.vm_data_addr)
             .ok_or_else(|| Box::new(InstructionError::MissingAccount) as Error)?;
         // vm_data_addr must always point to the beginning of the region
-        debug_assert_eq!(region.vm_addr, caller_account.vm_data_addr);
-        let new_region = create_memory_region_of_account(callee_account, region.vm_addr)?;
+        debug_assert_eq!(region.vm_addr_range().start, caller_account.vm_data_addr);
+        let new_region =
+            create_memory_region_of_account(callee_account, region.vm_addr_range().start)?;
         unsafe {
             memory_mapping.replace_region(region_index, new_region)?;
         }
@@ -1053,10 +1110,10 @@ fn update_caller_account(
     }
 
     if prev_len != post_len {
-        // this is the len field in the AccountInfo::data slice
+        // Rust and C account infos keep a separate length. invoke_signed_v2
+        // uses the serialized length immediately before the data for both writes.
         *caller_account.ref_to_len_in_vm = post_len as u64;
 
-        // this is the len field in the serialized parameters
         let serialized_len_ptr = translate_type_mut_for_cpi::<u64>(
             memory_mapping,
             caller_account.vm_data_addr.saturating_sub(size_of::<u64>() as u64),
@@ -1338,12 +1395,15 @@ mod tests {
         );
 
         let program_id = Pubkey::new_unique();
-        let accounts = vec![AccountMeta {
-            pubkey: Pubkey::new_unique(),
-            is_signer: true,
-            is_writable: false,
-        }];
-        let data = b"ins data".to_vec();
+        let accounts = vec![
+            AccountMeta {
+                pubkey: Pubkey::new_unique(),
+                is_signer: true,
+                is_writable: false,
+            };
+            8
+        ];
+        let data = vec![0; 249];
         let vm_addr = MM_INPUT_START;
         let (_mem, region) = MockInstruction {
             program_id,
@@ -1367,10 +1427,16 @@ mod tests {
             ))
             .unwrap();
 
+        let remaining = invoke_context.transaction_context.compute_meter.get_remaining();
         let ins = translate_instruction_rust(vm_addr, &invoke_context).unwrap();
         assert_eq!(ins.program_id, program_id);
         assert_eq!(ins.accounts, accounts);
         assert_eq!(ins.data, data);
+        // Metas (272 bytes) and instruction data (249 bytes) are rounded separately.
+        assert_eq!(
+            invoke_context.transaction_context.compute_meter.get_remaining(),
+            remaining - 1
+        );
     }
 
     #[test]
@@ -1546,7 +1612,7 @@ mod tests {
             let mut borrowed = instruction.try_borrow_instruction_account(0).unwrap();
             assert_eq!(borrowed.get_lamports(), account.lamports());
             update_caller_account_region(&mut mapping, true, &caller, &mut borrowed).unwrap();
-            assert!(mapping.store::<u8>(1, caller.vm_data_addr).is_err());
+            assert!(mapping.store_first_attempt::<u8>(1, caller.vm_data_addr).is_err());
             assert_eq!(borrowed.get_data(), account.data());
         }
     }

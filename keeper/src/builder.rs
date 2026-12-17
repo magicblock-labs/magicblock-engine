@@ -22,8 +22,7 @@ use nucleus::{
     metrics::EventTimer,
     shutdown::ShutdownManager,
 };
-use serde::de::DeserializeOwned;
-use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
+use solana_account::{AccountBuilder, AccountMode, AccountSharedData, ReadableAccount};
 use solana_program_runtime::invoke_context::BuiltinFunctionWithContext;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar;
@@ -213,7 +212,8 @@ impl KeeperBuilder {
 
     /// Creates the genesis sysvars; subsequent startup always reads persisted state.
     fn seed_sysvars(&self, accounts: &mut Vec<AccountEntry>) {
-        let hashes = SlotHashes::new(&[Default::default(); SLOTHASH_ENTRIES]);
+        let entries: [_; SLOTHASH_ENTRIES] = std::array::from_fn(|_| Default::default());
+        let hashes = SlotHashes::new(&entries);
         let schedule = self.epoch_schedule();
         let clock = crate::clock(&schedule, Block::default());
         accounts.extend([
@@ -255,17 +255,17 @@ impl KeeperBuilder {
         let caches = self.caches(persisted_latest(slothashes, clock));
         // Merge the two ascending streams so ExpiringCache's eviction queue
         // stays ordered, preferring blockstore data for overlapping slots.
-        let mut persisted = slothashes.slot_hashes().iter().rev().copied().peekable();
+        let mut persisted = slothashes.slot_hashes().iter().rev().peekable();
         while let Some(entry) = rx.recv().await {
-            while let Some((slot, hash)) = persisted.next_if(|(slot, _)| *slot < entry.block.slot) {
-                caches.restore_hash(slot, hash);
+            while let Some(entry) = persisted.next_if(|hash| hash.slot < entry.block.slot) {
+                caches.restore_hash(entry.slot, entry.hash);
             }
-            let _ = persisted.next_if(|(slot, _)| *slot == entry.block.slot);
+            let _ = persisted.next_if(|hash| hash.slot == entry.block.slot);
             caches.restore(entry);
         }
         response.recv().await??;
-        for (slot, hash) in persisted {
-            caches.restore_hash(slot, hash);
+        for entry in persisted {
+            caches.restore_hash(entry.slot, entry.hash);
         }
         Ok(caches)
     }
@@ -349,11 +349,11 @@ impl KeeperBuilder {
 
 fn persisted_latest(slothashes: &SlotHashes, clock: &Clock) -> Block {
     let hashes = slothashes.slot_hashes();
-    hashes.first().map_or(Block::default(), |&(slot, hash)| Block {
-        slot,
-        hash,
+    hashes.first().map_or(Block::default(), |entry| Block {
+        slot: entry.slot,
+        hash: entry.hash,
         time: clock.unix_timestamp,
-        parent: hashes.get(1).map(|(_, hash)| *hash).unwrap_or_default(),
+        parent: hashes.get(1).map(|entry| entry.hash).unwrap_or_default(),
     })
 }
 
@@ -378,10 +378,11 @@ pub(crate) const DEFAULT_FEATURES: &[Pubkey] = &[
     feature::enable_secp256r1_precompile::ID,
 ];
 
-fn load_sysvar<S: DeserializeOwned + SysvarId>(loader: &AccountLoader<'_>) -> Result<S> {
+fn load_sysvar<S: wincode::DeserializeOwned<Dst = S> + SysvarId>(
+    loader: &AccountLoader<'_>,
+) -> Result<S> {
     loader
-        .read(&S::id(), |account| account.deserialize_data::<S>())?
+        .read(&S::id(), |account| wincode::deserialize(account.data()))?
         .ok_or(KeeperError::MissingSysvar(S::id()))?
-        .map_err(AccountsDBError::from)
-        .map_err(Into::into)
+        .map_err(|error| KeeperError::DecodeSysvar(S::id(), error))
 }

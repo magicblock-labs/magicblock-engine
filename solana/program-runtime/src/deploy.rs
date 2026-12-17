@@ -5,7 +5,7 @@ use {
         invoke_context::InvokeContext,
         loaded_programs::{ProgramCacheEntry, ProgramCacheForTxBatch, ProgramRuntimeEnvironment},
     },
-    solana_instruction::error::InstructionError,
+    solana_instruction_error::InstructionError,
     solana_pubkey::Pubkey,
     solana_sbpf::{
         elf::{ElfError, Executable},

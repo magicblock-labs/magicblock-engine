@@ -17,7 +17,7 @@ use {
         instruction::SVMInstruction,
         message_address_table_lookup::SVMMessageAddressTableLookup,
         svm_message::{SVMMessage, SVMStaticMessage},
-        svm_transaction::SVMTransaction,
+        svm_transaction::SVMStaticTransaction,
     },
     std::collections::HashSet,
 };
@@ -162,6 +162,22 @@ impl<D: TransactionData> SVMStaticMessage for ResolvedTransactionView<D> {
         self.view.num_requested_write_locks()
     }
 
+    fn num_readonly_signed_static_accounts(&self) -> u8 {
+        self.view.num_readonly_signed_static_accounts()
+    }
+
+    fn num_readonly_unsigned_static_accounts(&self) -> u8 {
+        self.view.num_readonly_unsigned_static_accounts()
+    }
+
+    fn is_signer(&self, index: usize) -> bool {
+        self.view.is_signer(index)
+    }
+
+    fn is_invoked(&self, key_index: usize) -> bool {
+        self.view.is_invoked(key_index)
+    }
+
     fn recent_blockhash(&self) -> &Hash {
         self.view.recent_blockhash()
     }
@@ -214,20 +230,9 @@ impl<D: TransactionData> SVMMessage for ResolvedTransactionView<D> {
             .get(index / 64)
             .is_some_and(|word| word & (1 << (index % 64)) != 0)
     }
-
-    fn is_signer(&self, index: usize) -> bool {
-        index < usize::from(self.view.num_required_signatures())
-    }
-
-    fn is_invoked(&self, key_index: usize) -> bool {
-        let Ok(index) = u8::try_from(key_index) else {
-            return false;
-        };
-        self.view.instructions_iter().any(|ix| ix.program_id_index == index)
-    }
 }
 
-impl<D: TransactionData> SVMTransaction for ResolvedTransactionView<D> {
+impl<D: TransactionData> SVMStaticTransaction for ResolvedTransactionView<D> {
     fn signature(&self) -> &Signature {
         &self.view.signatures()[0]
     }

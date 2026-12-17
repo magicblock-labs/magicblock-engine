@@ -3,11 +3,11 @@
 //! The index maps compact pubkey tags to storage offsets and owner tags,
 //! plus a freelist keyed by image size.
 
-use std::{fs, mem, path::Path};
+use std::{convert::Infallible, fs, mem, path::Path};
 
 use heed::{
-    Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, IntegerComparator, Result, RoIter,
-    RoTxn, RwTxn, WithTls, iteration_method::MoveOnCurrentKeyDuplicates,
+    CommitOrAbort, Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, IntegerComparator,
+    Result, RoIter, RoTxn, RwTxn, WithTls, iteration_method::MoveOnCurrentKeyDuplicates,
 };
 use solana_pubkey::Pubkey;
 
@@ -74,11 +74,11 @@ pub(crate) struct Index {
     /// LMDB environment for the on-disk index.
     pub(super) env: Env,
     /// Account pubkey -> offset + owner keytag.
-    pub(super) accounts: Database<PubkeyBytes, OwnerAndOffset>,
+    pub(super) accounts: Database<'static, PubkeyBytes, OwnerAndOffset>,
     /// Owner keytag -> multiple account offsets, stored as duplicate values.
-    pub(super) programs: Database<KeyTail, Offset>,
+    pub(super) programs: Database<'static, KeyTail, Offset>,
     /// Image size in storage units -> multiple free offsets, stored as duplicate values.
-    pub(super) freelist: Database<U64LE, Offset, IntegerComparator>,
+    pub(super) freelist: Database<'static, U64LE, Offset, IntegerComparator>,
 }
 
 impl Index {
@@ -99,22 +99,30 @@ impl Index {
                 .open(path)?
         };
 
-        let mut txn = env.write_txn()?;
-        let accounts = env.database_options().name(ACCOUNTS_INDEX).types().create(&mut txn)?;
-        let programs = env
-            .database_options()
-            .name(PROGRAMS_INDEX)
-            .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
-            .types()
-            .create(&mut txn)?;
-        let freelist = env
-            .database_options()
-            .name(FREELIST_INDEX)
-            .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
-            .key_comparator()
-            .types()
-            .create(&mut txn)?;
-        txn.commit()?;
+        let txn = env.write_txn()?;
+        let databases = env.create_databases_and_commit(txn, |opener, txn| -> Result<_> {
+            let accounts = opener.database_options().name(ACCOUNTS_INDEX).types().create(txn)?;
+            let programs = opener
+                .database_options()
+                .name(PROGRAMS_INDEX)
+                .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
+                .types()
+                .create(txn)?;
+            let freelist = opener
+                .database_options()
+                .name(FREELIST_INDEX)
+                .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
+                .key_comparator()
+                .types()
+                .create(txn)?;
+            Ok(CommitOrAbort::<_, Infallible>::Commit((
+                accounts, programs, freelist,
+            )))
+        })?;
+        let (accounts, programs, freelist) = match databases {
+            CommitOrAbort::Commit(databases) => databases,
+            CommitOrAbort::Abort(never) => match never {},
+        };
         Ok(Self {
             env,
             accounts,
