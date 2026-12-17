@@ -774,7 +774,8 @@ async fn restart_before_block_boundary_resumes_durable_prefix() {
     let seed = [(state, 0, AccountMode::Delegated)];
     let (mut leader, mut follower) = engines(&seed, &seed).await;
     let addr = loopback_addr();
-    let mut dispatcher = dispatcher(addr, &leader, &[follower.signer().pubkey()]).await;
+    let follower_identity = follower.signer().pubkey();
+    let mut first_dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
     let closed = leader.sync().await;
@@ -796,6 +797,8 @@ async fn restart_before_block_boundary_resumes_durable_prefix() {
     let (dirs, authority) = time::timeout(TIMEOUT, follower.close())
         .await
         .expect("shutdown does not wait for the leader to close the block");
+    // Join the old stream without relying on more writes from the manually paced source.
+    first_dispatcher.terminate().await;
     let follower = TestEngine::with(dirs, authority).await;
     assert_eq!(follower.superblocks().position(), closed);
     assert_eq!(follower.blocks().current_slot(), open_slot);
@@ -810,6 +813,8 @@ async fn restart_before_block_boundary_resumes_durable_prefix() {
     assert_eq!(follower.blocks().current_slot(), open_slot);
     assert_eq!(load_v42_data(&follower, state), Some(1));
 
+    let addr = loopback_addr();
+    let mut second_dispatcher = dispatcher(addr, &leader, &[follower_identity]).await;
     let mut positions = stream(addr, &mut follower);
     leader.advance(1).await;
     let expected = leader.sync().await;
@@ -828,7 +833,7 @@ async fn restart_before_block_boundary_resumes_durable_prefix() {
     );
 
     follower.close().await;
-    dispatcher.terminate().await;
+    second_dispatcher.terminate().await;
     leader.close().await;
 }
 
