@@ -53,24 +53,18 @@ impl TransactionSimulator {
             _ = shutdown.signalled() => None,
             message = self.rx.recv() => message,
         } {
-            self.handle_message(message);
+            match message {
+                SimulatorMessage::Transaction(simulation) => self.process(simulation),
+                SimulatorMessage::Block(block) => {
+                    self.svm.transition(block.hash, self.state.clock(block));
+                }
+                SimulatorMessage::Barrier(guard) => {
+                    let _ = guard.acknowledged.send(());
+                    let _ = guard.released.await;
+                }
+            }
         }
         ShutdownReason::Signalled
-    }
-
-    fn handle_message(&mut self, msg: SimulatorMessage) {
-        match msg {
-            SimulatorMessage::Transaction(simulation) => {
-                self.process(simulation);
-            }
-            SimulatorMessage::Block(block) => {
-                self.svm.transition(block.hash, self.state.clock(block))
-            }
-            SimulatorMessage::Barrier(guard) => {
-                let _ = guard.acknowledged.send(());
-                let _ = guard.released.recv();
-            }
-        };
     }
 
     /// Resolves and executes a single transaction on owned account copies,

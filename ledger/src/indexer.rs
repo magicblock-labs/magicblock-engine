@@ -6,6 +6,7 @@ use fjall::Keyspace;
 use flume::{Receiver, Sender};
 use nucleus::Slot;
 use solana_signature::Signature;
+use tokio::sync::oneshot;
 
 use crate::{
     Ledger,
@@ -45,11 +46,11 @@ impl IndexerHandle {
         self.0.send(message).map_err(|_| LedgerError::IndexerClosed)
     }
 
-    /// Fences preceding blocks, syncing in place or rotating to `next`.
+    /// Blocks the appender thread until preceding blocks are synced or the index rotates to `next`.
     pub(crate) fn fence(&self, next: Option<Keyspace>) -> Result<()> {
         let (response, acknowledged) = oneshot::channel();
         self.send(IndexMessage::Fence { next, response })?;
-        acknowledged.recv().map_err(|_| LedgerError::IndexerFenceClosed)
+        acknowledged.blocking_recv().map_err(|_| LedgerError::IndexerFenceClosed)
     }
 }
 

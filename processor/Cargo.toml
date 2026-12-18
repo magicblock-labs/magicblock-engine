@@ -16,7 +16,6 @@ name = "processor"
 accountsdb = { workspace = true }
 keeper = { workspace = true }
 nucleus = { workspace = true, features = ["runtime"] }
-oneshot = { workspace = true }
 
 ahash = { workspace = true }
 blake3 = { workspace = true }

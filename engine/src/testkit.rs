@@ -124,9 +124,10 @@ impl TestEngine {
 
     /// Drains engine work, flushes queued ledger appends, and returns the durable cursor.
     pub async fn sync(&self) -> BlockstorePosition {
-        drop(self.barrier().await.unwrap());
-        self.superblocks().sync().unwrap();
-        self.superblocks().position()
+        let _barrier = self.barrier().await.unwrap();
+        let superblocks = self.superblocks();
+        superblocks.sync().await.unwrap();
+        superblocks.position()
     }
 
     /// Full committed account, or `None` when absent/closed.

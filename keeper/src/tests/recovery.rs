@@ -17,6 +17,7 @@ use solana_sysvar::{
     clock::Clock, epoch_schedule::EpochSchedule, rent::Rent, slot_hashes::SysvarId,
 };
 use solana_transaction_error::TransactionError;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::TestKeeper;
 use crate::ResolvedTransaction;
@@ -353,15 +354,12 @@ async fn restores_blockhash_history_from_ledger_and_snapshot() {
         keeper.blocks().is_valid(&ledger_hash),
         "follower restores history beyond SlotHashes from the blockstore"
     );
-    let status = keeper.transactions().subscribe_signature(signature).await;
+    let mut status = keeper.transactions().subscribe_signature(signature).await;
     assert_eq!(
         keeper.transactions().append(&transaction).await.unwrap(),
         Err(TransactionError::AlreadyProcessed)
     );
-    assert!(matches!(
-        status.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
+    assert!(matches!(status.try_recv(), Err(TryRecvError::Empty)));
     assert!(
         keeper.transactions().status(signature).await.unwrap().is_none(),
         "recovered follower signature has no historical status"

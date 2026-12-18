@@ -3,11 +3,12 @@
 use derive_more::Deref;
 use keeper::{AccountLease, ExecutionRecord, ResolvedTransaction, TransactionView};
 use magic_root_interface::{ACCOUNT_CHANGED, MagicRootInstruction, PostFinalize};
-use nucleus::runtime::ExecutionRequest;
+use nucleus::{runtime::ExecutionRequest, shutdown::Service};
 use processor::{SequencerMessage, Simulation, SimulatorMessage};
 use solana_account::{AccountFieldPatch, AccountMode, OwnedAccount};
 use solana_instruction::Instruction;
 use solana_transaction::{TransactionError, TransactionResult};
+use tokio::sync::oneshot;
 
 use crate::{
     Engine, IntoTransactionView,
@@ -177,7 +178,8 @@ impl<'a> TransactionAccessor<'a> {
     /// request-specific result or the host shuts down the process on an
     /// infrastructure failure. Cancelling this wait does not cancel the transaction.
     pub async fn execute(self) -> Result<TransactionResult<()>> {
-        Ok(self.submit().await?.await?)
+        let completion = self.submit().await?;
+        Ok(completion.await?)
     }
 
     /// Transfers completion ownership with the submission, without subscribing.
@@ -216,7 +218,12 @@ impl<'a> TransactionAccessor<'a> {
             transaction: self.transaction,
             response,
         });
-        self.engine.sequencer.simulation.send(msg).await?;
-        rx.await.map_err(Into::into)
+        self.engine
+            .sequencer
+            .simulation
+            .send(msg)
+            .await
+            .map_err(|_| Service::TransactionSimulator)?;
+        rx.await.map_err(|_| Service::TransactionSimulator.into())
     }
 }

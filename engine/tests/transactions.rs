@@ -19,7 +19,7 @@ use solana_account::{AccountMode, ReadableAccount};
 use solana_instruction_error::InstructionError;
 use solana_packet::PACKET_DATA_SIZE;
 use solana_transaction::TransactionError;
-use tokio::time;
+use tokio::{sync::oneshot::error::TryRecvError, time};
 use v42_calculator_interface::builder::{Expr as E, transfer};
 
 // The Engine accepts the same standard wire formats produced by Solana clients
@@ -376,7 +376,7 @@ async fn schedule_is_fire_and_forget() {
     let mut updates = te.accounts().subscribe(output).await;
     let (signature, transaction) =
         signed_view(&te, None, (E::acc(0) + E::lit(7)).compose(output, &[]));
-    let first = te.transactions().subscribe_signature(signature).await;
+    let mut first = te.transactions().subscribe_signature(signature).await;
     let barrier = te.barrier().await.unwrap();
     {
         let simulation = te
@@ -401,10 +401,7 @@ async fn schedule_is_fire_and_forget() {
         .await
         .unwrap();
     // Queue acknowledgement must not wait for admission behind this barrier.
-    assert!(matches!(
-        first.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
+    assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
     drop(barrier);
     let txn = transaction.inner_data().as_ref().clone();
     let simulation = te.transaction(txn).unwrap().simulate(true);

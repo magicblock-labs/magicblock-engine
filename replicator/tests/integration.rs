@@ -474,7 +474,7 @@ async fn internal_pacing_restart() {
     {
         time::timeout(TIMEOUT, snapshots.recv()).await.unwrap().unwrap();
     }
-    leader.superblocks().sync().unwrap();
+    leader.superblocks().sync().await.unwrap();
     let addr = loopback_addr();
     let follower_identity = follower.signer().pubkey();
     let source = leader.clone();

@@ -64,7 +64,6 @@ heed = { version = "0.23.1", default-features = false }
 itertools = "0.15.0"
 memmap2 = "0.9.12"
 num_cpus = "1.17.0"
-oneshot = "0.2.1"
 parking_lot = "0.12.5"
 prometheus = { version = "0.14.0", default-features = false }
 qualifier_attr = "0.2.2"

@@ -8,7 +8,7 @@ use std::{
 
 use accountsdb::{AccountEntry, AccountsDB};
 use ledger::{
-    LedgerRequestError,
+    LedgerError,
     request::*,
     schema::{Event, Signed, SuperblockSeal, TransactionEntry, signature_prefix},
 };
@@ -30,7 +30,10 @@ use solana_sysvar::{
     slot_hashes::{SlotHashes, SysvarId},
 };
 use solana_transaction_error::{TransactionError, TransactionResult};
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::sync::{
+    mpsc::{Receiver, UnboundedReceiver},
+    oneshot,
+};
 
 use crate::{
     AccountLease, ExecutionRecord, FullTransaction, Keeper, ResolvedTransaction,
@@ -160,14 +163,11 @@ impl<'a> TransactionsAccessor<'a> {
         &self,
         signature: Signature,
     ) -> oneshot::Receiver<TransactionStatus> {
-        let subscriptions = &self.keeper.subscriptions.signatures;
-        let rx = subscriptions.subscribe(signature).await;
-        // Register before reading: commit caches its result before fanout, so
-        // racing publication is observed through either the channel or status.
-        if let Some(Some(status)) = self.cached_status(&signature) {
-            subscriptions.send_async(&signature, &status).await;
-        }
-        rx
+        self.keeper
+            .subscriptions
+            .signatures
+            .subscribe(signature, || self.cached_status(&signature).flatten())
+            .await
     }
 
     /// Subscribes to executed transactions mentioning `account`, including failures and their logs.
@@ -436,11 +436,10 @@ impl SuperblockAccessor<'_> {
         Ok(completion)
     }
 
-    /// Blocks until every queued append event has been flushed and made durable.
-    pub fn sync(&self) -> Result<()> {
+    /// Waits until every queued append event has been flushed and made durable.
+    pub async fn sync(&self) -> Result<()> {
         let (response, ack) = oneshot::channel();
-        let event = Event::Sync { response };
-        self.keeper.ledger.appender.send(event)?;
-        ack.recv().map_err(LedgerRequestError::from).map_err(Into::into)
+        self.keeper.ledger.appender.send_async(Event::Sync { response }).await?;
+        Ok(ack.await.map_err(LedgerError::AppenderResponseClosed)?)
     }
 }

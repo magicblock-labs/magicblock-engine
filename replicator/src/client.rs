@@ -7,12 +7,10 @@ use std::{
 };
 
 use derive_more::Deref;
-use engine::{
-    EngineError, ExternalEngine, TransactionAccessor, TransactionVerifier, VerifiedTransaction,
-};
+use engine::{ExternalEngine, TransactionAccessor, TransactionVerifier, VerifiedTransaction};
 use flume::{Receiver, Sender};
 use ledger::{
-    Superblock,
+    LedgerError, Superblock,
     schema::{
         Block, Checkpoint, DecodedBlockstoreEntry, Reset, Signed, SuperblockSeal, blockstore,
     },
@@ -145,10 +143,8 @@ impl ReplicationClient {
     async fn run(self, shutdown: &ShutdownHandle) -> Result<BlockstorePosition> {
         loop {
             let (barrier, position) = self.resume().await?;
-            let stream = tokio::select! {
-                biased;
-                _ = shutdown.signalled() => return Ok(position),
-                stream = self.reconnect(position) => stream?,
+            let Some(stream) = self.reconnect(position, shutdown).await? else {
+                return Ok(position);
             };
             drop(barrier);
             let connected = metrics::client_connection();
@@ -213,7 +209,7 @@ impl ReplicationClient {
             Metadata::Superblock(expected) => {
                 // Durably rotate before applying any more upstream work.
                 let sealed = self.engine.finalize_superblock(Some(expected))?;
-                sealed.await.map_err(EngineError::from)?;
+                sealed.await.map_err(LedgerError::AppenderResponseClosed)?;
             }
             Metadata::Reset(reset) => self.engine.append_reset(reset)?,
             Metadata::Checkpoint(checkpoint) => {
@@ -235,24 +231,32 @@ impl ReplicationClient {
     /// Syncs the cursor after the last accepted message and holds it stable for the handshake.
     async fn resume(&self) -> Result<(BarrierHandle, BlockstorePosition)> {
         let guard = self.barrier().await?;
-        self.superblocks().sync()?;
+        let superblocks = self.superblocks();
+        superblocks.sync().await?;
         // Resume uses a byte offset in the reconstructed blockstore. The
         // source must serve only history written with the same encoding policy and codec.
-        Ok((guard, self.superblocks().position()))
+        Ok((guard, superblocks.position()))
     }
 
     /// Retries transport establishment from one quiesced durable cursor.
-    async fn reconnect(&self, position: BlockstorePosition) -> Result<ReplicationStream> {
+    async fn reconnect(
+        &self,
+        position: BlockstorePosition,
+        shutdown: &ShutdownHandle,
+    ) -> Result<Option<ReplicationStream>> {
+        let mut retry = time::interval(RETRY_DELAY);
         for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
-            if attempt > 1 {
-                let delay = RETRY_DELAY * (attempt - 1) as u32;
-                time::interval_at(time::Instant::now() + delay, delay).tick().await;
+            tokio::select! {
+                biased;
+                _ = shutdown.signalled() => return Ok(None),
+                _ = retry.tick() => {}
             }
             metrics::client_connection_attempt();
-            match self.connect(position) {
+            // An accepted snapshot must finish sealing before reporting restart.
+            match self.connect(position).await {
                 Ok(stream) => {
                     info!(attempt, ?position, "replication stream connected");
-                    return Ok(stream);
+                    return Ok(Some(stream));
                 }
                 Err(ReplicationError::IO(error)) => {
                     warn!(attempt, ?error, "replication reconnect failed");
@@ -262,12 +266,13 @@ impl ReplicationClient {
                 }
                 Err(error) => return Err(error),
             }
+            retry.reset_after(RETRY_DELAY * attempt as u32);
         }
         Err(ReplicationError::ReconnectExhausted)
     }
 
     /// Authenticates one resume request and returns its blockstore stream.
-    fn connect(&self, position: BlockstorePosition) -> Result<ReplicationStream> {
+    async fn connect(&self, position: BlockstorePosition) -> Result<ReplicationStream> {
         let _timer = metrics::time(Operation::ClientConnect);
         let mut connection = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT)?;
         connection.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -288,7 +293,7 @@ impl ReplicationClient {
 
         match handshake.payload {
             HandshakeResponse::Snapshot(meta) => {
-                self.stage_snapshot(&mut connection, meta)?;
+                self.stage_snapshot(&mut connection, meta).await?;
                 Err(ReplicationError::RestartRequired(
                     meta.superblock.payload.id,
                 ))
@@ -303,7 +308,11 @@ impl ReplicationClient {
     }
 
     /// Durably stages a snapshot and records its bootstrap seal.
-    fn stage_snapshot(&self, connection: &mut impl Read, meta: SnapshotMetadata) -> Result<()> {
+    async fn stage_snapshot(
+        &self,
+        connection: &mut impl Read,
+        meta: SnapshotMetadata,
+    ) -> Result<()> {
         let _timer = metrics::time(Operation::ClientStageSnapshot);
         if !meta.superblock.verify(&self.authority()) {
             return Err(ReplicationError::InvalidSignature("superblock"));
@@ -320,7 +329,8 @@ impl ReplicationClient {
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, archive)?;
-        superblocks.append(meta.superblock)?.recv().map_err(EngineError::from)?;
+        let sealed = superblocks.append(meta.superblock)?;
+        sealed.await.map_err(LedgerError::AppenderResponseClosed)?;
         info!(?meta, "replication snapshot staged");
         Ok(())
     }

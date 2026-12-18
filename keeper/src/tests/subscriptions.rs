@@ -18,6 +18,7 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
+use tokio::sync::oneshot::error::TryRecvError;
 
 /// Proves unicast exclusivity and nonblocking delivery, persistent fanout,
 /// terminal fanout, slow multicast receiver removal, and native feed bounds.
@@ -65,27 +66,27 @@ async fn subscribers_send_semantics() {
 
     let signatures = Signatures::default();
     let signature = Signature::from([1; 64]);
+    let subscribe = || signatures.subscribe(signature, || None);
     signatures.send(&signature, &TransactionStatus { slot: 19, result: Ok(()) });
-    let first = signatures.subscribe(signature).await;
-    let closed = signatures.subscribe(signature).await;
+    let mut first = subscribe().await;
+    let closed = subscribe().await;
     drop(closed);
     signatures.cleanup().await;
-    assert!(matches!(
-        first.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
-    let second = signatures.subscribe(signature).await;
+    assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+    // Leave a dropped receiver in the fanout instead of pruning it first.
+    drop(subscribe().await);
+    let second = subscribe().await;
     signatures.send(&signature, &TransactionStatus { slot: 20, result: Ok(()) });
     assert_eq!(first.await.unwrap().slot, 20);
     assert_eq!(second.await.unwrap().slot, 20);
-    let third = signatures.subscribe(signature).await;
+    let third = subscribe().await;
     signatures.send(&signature, &TransactionStatus { slot: 21, result: Ok(()) });
     assert_eq!(third.await.unwrap().slot, 21);
-    let closed = signatures.subscribe(signature).await;
+    let closed = subscribe().await;
     drop(closed);
     signatures.cleanup().await;
     signatures.cleanup().await;
-    let reopened = signatures.subscribe(signature).await;
+    let reopened = subscribe().await;
     signatures.send(&signature, &TransactionStatus { slot: 22, result: Ok(()) });
     assert_eq!(reopened.await.unwrap().slot, 22);
 
@@ -231,26 +232,20 @@ async fn check_feed(keeper: &Keeper) {
 async fn append_dedup_and_status_sentinel() {
     let keeper = TestKeeper::new().await;
     let (signature, txn) = signed_tx();
-    let original = keeper.transactions().subscribe_signature(signature).await;
+    let mut original = keeper.transactions().subscribe_signature(signature).await;
 
     // First append writes to the ledger; the duplicate is dropped.
     assert!(
         keeper.transactions().append(&txn).await.unwrap().is_ok(),
         "first append is accepted"
     );
-    let duplicate = keeper.transactions().subscribe_signature(signature).await;
+    let mut duplicate = keeper.transactions().subscribe_signature(signature).await;
     assert_eq!(
         keeper.transactions().append(&txn).await.unwrap(),
         Err(TransactionError::AlreadyProcessed)
     );
-    assert!(matches!(
-        duplicate.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
-    assert!(matches!(
-        original.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
+    assert!(matches!(duplicate.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(original.try_recv(), Err(TryRecvError::Empty)));
 
     // The sentinel makes status() return None from the cache.
     assert!(keeper.transactions().status(signature).await.unwrap().is_none());
@@ -263,15 +258,12 @@ async fn append_dedup_and_status_sentinel() {
     );
     let txn =
         ResolvedTransaction::try_new(view, Some(Default::default()), &Default::default()).unwrap();
-    let rejected = keeper.transactions().subscribe_signature(signature).await;
+    let mut rejected = keeper.transactions().subscribe_signature(signature).await;
     assert_eq!(
         keeper.transactions().append(&txn).await.unwrap(),
         Err(TransactionError::BlockhashNotFound)
     );
-    assert!(matches!(
-        rejected.try_recv(),
-        Err(oneshot::TryRecvError::Empty)
-    ));
+    assert!(matches!(rejected.try_recv(), Err(TryRecvError::Empty)));
     assert!(keeper.transactions().status(signature).await.unwrap().is_none());
     assert_eq!(
         keeper.transactions().append(&txn).await.unwrap(),

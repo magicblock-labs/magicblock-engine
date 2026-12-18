@@ -268,7 +268,7 @@ where
         .await
         .expect("snapshot archives in time")
         .expect("snapshot archive is published");
-    keeper.superblocks().sync().expect("superblock seal completes");
+    keeper.superblocks().sync().await.expect("superblock seal completes");
     archive
 }
 

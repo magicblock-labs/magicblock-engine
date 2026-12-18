@@ -2273,7 +2273,6 @@ dependencies = [
  "magicblock-ledger",
  "magicblock-processor",
  "num_cpus",
- "oneshot",
  "rand 0.10.5",
  "solana-account",
  "solana-compute-budget-program",
@@ -2305,7 +2304,6 @@ version = "0.30.1"
 dependencies = [
  "agave-transaction-view",
  "derive_more",
- "oneshot",
  "prometheus",
  "serde",
  "serde_with",
@@ -2343,7 +2341,6 @@ dependencies = [
  "magicblock-engine-nucleus",
  "magicblock-keeper",
  "magicblock-ledger",
- "oneshot",
  "parking_lot",
  "scc",
  "smallvec",
@@ -2383,7 +2380,6 @@ dependencies = [
  "magicblock-ledger",
  "memmap2",
  "num_cpus",
- "oneshot",
  "parking_lot",
  "rustix",
  "solana-pubkey 4.4.0",
@@ -2409,7 +2405,6 @@ dependencies = [
  "magicblock-accountsdb",
  "magicblock-engine-nucleus",
  "magicblock-keeper",
- "oneshot",
  "smallvec",
  "solana-account",
  "solana-compute-budget-instruction",
@@ -2619,12 +2614,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "oneshot"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe21416a02c693fb9f980befcb230ecc70b0b3d1cc4abf88b9675c4c1457f0c"
 
 [[package]]
 name = "oorandom"

@@ -13,7 +13,7 @@ use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use accountsdb::{AccountEntry, AccountsDB};
@@ -249,8 +249,8 @@ impl Keeper {
 
     /// Fences queued ledger writes and indexes before flushing persisted accounts.
     /// Does not save volatile accounts or stop any workers.
-    pub fn sync(&self) -> Result<()> {
-        self.superblocks().sync()?;
+    pub async fn sync(&self) -> Result<()> {
+        self.superblocks().sync().await?;
         self.accountsdb.flush(true).map_err(Into::into)
     }
 
@@ -263,18 +263,18 @@ impl Keeper {
             if shutdown.signalled().await == ShutdownSignal::Abort {
                 return ShutdownReason::Signalled;
             }
-            state.shutdown(dump).into()
+            state.shutdown(dump).await.into()
         });
     }
 
-    fn shutdown(&self, dump: bool) -> Result<()> {
+    async fn shutdown(&self, dump: bool) -> Result<()> {
         let dumped = if dump {
             self.accountsdb.dump(None).map_err(KeeperError::from)
         } else {
             Ok(())
         };
         // Fence the ledger before flushing accounts; the Ledger tier owns stopping it.
-        let synced = self.sync();
+        let synced = self.sync().await;
         self.archiver.wait();
         dumped.and(synced)
     }

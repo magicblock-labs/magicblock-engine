@@ -84,7 +84,7 @@ impl Engine {
             );
             return Err(ReplayError::StateMismatch.into());
         }
-        engine.sync()?;
+        engine.sync().await?;
         Ok(())
     }
 
