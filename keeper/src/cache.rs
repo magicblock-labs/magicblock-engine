@@ -252,10 +252,10 @@ impl BlocksCache {
         }
     }
 
-    /// Records `block` as the latest and adds its hash to the recent history.
+    /// Registers the hash before publishing `block` so readers can validate it.
     pub(crate) fn push(&self, block: Block) {
-        self.latest.store(block.into());
         self.history.push(block.hash, block.slot, block.slot);
+        self.latest.store(block.into());
         metrics::block_hash_entries(self.history.len());
     }
 }
