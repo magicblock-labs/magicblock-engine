@@ -10,7 +10,10 @@ use nucleus::shutdown::Service;
 use processor::ProcessorError;
 use solana_message::CompileError;
 use solana_transaction::{InstructionError, SignerError, TransactionError};
-use tokio::{sync::mpsc::error::SendError, task::JoinError};
+use tokio::{
+    sync::{mpsc::error::SendError, oneshot::error::RecvError},
+    task::JoinError,
+};
 
 /// Result type used by engine APIs.
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -69,8 +72,8 @@ impl From<InstructionError> for EngineError {
         Self::TransactionExecution(TransactionError::InstructionError(0, error))
     }
 }
-impl From<oneshot::RecvError> for EngineError {
-    fn from(_: oneshot::RecvError) -> Self {
+impl From<RecvError> for EngineError {
+    fn from(_: RecvError) -> Self {
         Self::ServiceUnavailable(Service::Sequencer)
     }
 }

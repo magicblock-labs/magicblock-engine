@@ -30,7 +30,7 @@ use nucleus::{
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction_error::{TransactionError, TransactionResult};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Ledger,
@@ -79,7 +79,12 @@ fn append(ledger: &Arc<Ledger>, events: Vec<Event>) {
         tx.send(event).unwrap();
     }
     tx.send(Event::Shutdown).unwrap();
-    LedgerAppender::run(ledger.clone(), rx, position, indexer(ledger)).unwrap();
+    let indexer = indexer(ledger);
+    let ledger = ledger.clone();
+    thread::spawn(move || LedgerAppender::run(ledger, rx, position, indexer))
+        .join()
+        .unwrap()
+        .unwrap();
 }
 
 /// Builds the compact account descriptor from a genuine transaction fixture.

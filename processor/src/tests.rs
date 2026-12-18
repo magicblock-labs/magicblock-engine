@@ -37,7 +37,7 @@ use solana_svm::transaction_processing_result::{
 };
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::TransactionError;
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 use v42_calculator_interface::builder::{Expr as E, transfer};
 
 /// End-to-end fixture with a real keeper, sequencer, simulator, and v42 program.

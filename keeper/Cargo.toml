@@ -26,7 +26,6 @@ ahash = { workspace = true }
 arc-swap = { workspace = true }
 derive_more = { workspace = true, features = ["from"] }
 flume = { workspace = true }
-oneshot = { workspace = true }
 parking_lot = { workspace = true }
 scc = { workspace = true }
 smallvec = { workspace = true }

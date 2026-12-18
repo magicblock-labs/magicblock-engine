@@ -12,7 +12,7 @@ use solana_svm::{
     transaction_processing_result::TransactionProcessingResult,
 };
 use solana_transaction_error::TransactionResult;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 use crate::{
     Slot,

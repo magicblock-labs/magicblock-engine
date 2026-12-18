@@ -26,7 +26,10 @@ use solana_account::{AccountSharedData, CoWAccount, ReadableAccount};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
     time::{MissedTickBehavior, interval},
 };
 
@@ -385,14 +388,18 @@ impl<K: Eq + Hash, V> Multicast<K, V> {
 pub(crate) type Signatures = Subscribers<Signature, oneshot::Sender<TransactionStatus>>;
 
 impl Signatures {
-    /// Registers before the caller checks retained status; publication caches
-    /// status before fanout, closing the registration/publication race.
+    /// Registers before checking cached status. Publication caches before
+    /// fanout, so either the producer or this lookup completes the waiters.
     pub(crate) async fn subscribe(
         &self,
         signature: Signature,
+        cached_status: impl FnOnce() -> Option<TransactionStatus>,
     ) -> oneshot::Receiver<TransactionStatus> {
         let (tx, rx) = oneshot::channel();
         self.insert(signature, tx).await;
+        if let Some(status) = cached_status() {
+            self.notify(self.entries.remove_async(&signature).await, &status);
+        }
         rx
     }
 
@@ -405,13 +412,6 @@ impl Signatures {
     pub(crate) fn send(&self, signature: &Signature, status: &TransactionStatus) {
         if !self.is_empty() {
             self.notify(self.entries.remove_sync(signature), status);
-        }
-    }
-
-    /// Delivers retained status without blocking an async subscriber on the map.
-    pub(crate) async fn send_async(&self, signature: &Signature, status: &TransactionStatus) {
-        if !self.is_empty() {
-            self.notify(self.entries.remove_async(signature).await, status);
         }
     }
 

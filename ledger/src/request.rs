@@ -11,11 +11,16 @@ use std::{
 
 use flume::Sender as RequestSender;
 use nucleus::Slot;
-use oneshot::{Receiver, Sender};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionResult;
-use tokio::{sync::mpsc, time};
+use tokio::{
+    sync::{
+        mpsc,
+        oneshot::{self, Receiver, Sender},
+    },
+    time,
+};
 
 use crate::{
     Result,

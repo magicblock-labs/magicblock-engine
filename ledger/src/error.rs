@@ -3,8 +3,7 @@
 use std::io;
 
 use agave_transaction_view::result::TransactionViewError;
-use oneshot::RecvError;
-use tokio::time::error::Elapsed;
+use tokio::{sync::oneshot::error::RecvError, time::error::Elapsed};
 
 use crate::LedgerVersion;
 
@@ -46,6 +45,9 @@ pub enum LedgerError {
     /// The appender lost its input without receiving the terminal event.
     #[error("ledger appender channel closed without shutdown")]
     AppenderClosed,
+    /// The ledger appender dropped a durability acknowledgment.
+    #[error("ledger appender response channel closed: {0}")]
+    AppenderResponseClosed(#[source] RecvError),
     /// The ledger index worker stopped accepting ordered work.
     #[error("ledger indexer channel closed")]
     IndexerClosed,

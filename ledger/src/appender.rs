@@ -9,9 +9,8 @@ use std::{
 use bitcode::Buffer;
 use flume::Receiver;
 use nucleus::{Slot, ledger::BlockstorePosition};
-use oneshot::Sender as Response;
 use solana_signature::Signature;
-use tokio::sync::watch::Sender;
+use tokio::sync::{oneshot, watch::Sender};
 use tracing::{info, warn};
 use wincode::Error;
 use zstd::{bulk::Compressor, zstd_safe::compress_bound};
@@ -264,7 +263,7 @@ impl LedgerAppender {
 }
 
 /// Acknowledge success or drop the sender, preserving the operation's error.
-fn acknowledge(result: Result<()>, response: Response<()>) -> Result<()> {
+fn acknowledge(result: Result<()>, response: oneshot::Sender<()>) -> Result<()> {
     result.inspect(|()| {
         let _ = response.send(());
     })

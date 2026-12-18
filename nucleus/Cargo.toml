@@ -36,7 +36,6 @@ notifier = ["tokio/sync"]
 runtime = [
     "agave-transaction-view/agave-unstable-api",
     "dep:derive_more",
-    "dep:oneshot",
     "dep:solana-svm",
     "dep:solana-transaction-error",
     "ledger",
@@ -63,7 +62,6 @@ tls = ["dep:solana-instruction-error", "dep:solana-pubkey", "dep:wincode"]
 
 [dependencies]
 derive_more = { workspace = true, optional = true, features = ["deref", "from"] }
-oneshot = { workspace = true, features = ["async"], optional = true }
 prometheus = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_with = { workspace = true, optional = true }
